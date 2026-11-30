@@ -17,7 +17,7 @@ cleanup_release_sync() {
 }
 trap cleanup_release_sync EXIT
 # Recover against the tag configuration even if main already develops another version.
-git show "$release_tag:Configuration/Release.json" > "$release_temp/Release.json"
+git show "$release_tag:ios/Configuration/Release.json" > "$release_temp/Release.json"
 release_repo="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["repository"])' "$release_temp/Release.json")"
 release_version="${release_tag#v}"
 guard_latest() {
@@ -30,7 +30,7 @@ guard_latest() {
 }
 guard_latest
 mkdir -p "$release_temp/distribution"
-git show "$release_tag:distribution/icon.png" > "$release_temp/distribution/icon.png"
+git show "$release_tag:ios/distribution/icon.png" > "$release_temp/distribution/icon.png"
 # Rehash actual remote bytes: a valid update.json alone does not prove an uploaded IPA.
 gh release download "$release_tag" --repo "$release_repo" \
   --pattern "Hongguo-iOS-${release_version}-unsigned.ipa" --dir "$release_temp"
@@ -49,7 +49,7 @@ for release_attempt in 1 2 3; do
   guard_latest
   git worktree add --detach "$release_worktree" origin/main
   # A concurrent higher-version feed must not be replaced by an older retry.
-  if python3 - "$release_worktree/distribution/update.json" "$release_temp/distribution/update.json" <<'PY'
+  if [[ -f "$release_worktree/ios/distribution/update.json" ]] && python3 - "$release_worktree/ios/distribution/update.json" "$release_temp/distribution/update.json" <<'PY'
 import json, re, sys
 from pathlib import Path
 def key(document):
@@ -68,17 +68,15 @@ PY
     release_status=$?
     if [[ "$release_status" == 42 ]]; then exit 0; else exit "$release_status"; fi
   fi
-  mkdir -p "$release_worktree/distribution"
+  mkdir -p "$release_worktree/ios/distribution"
   for release_file in update.json source.json source-cn.json source-cn-backup.json; do
-    cp "$release_temp/distribution/$release_file" "$release_worktree/distribution/$release_file"
+    cp "$release_temp/distribution/$release_file" "$release_worktree/ios/distribution/$release_file"
   done
-  git -C "$release_worktree" add -- distribution/update.json distribution/source.json distribution/source-cn.json distribution/source-cn-backup.json
+  git -C "$release_worktree" add -- ios/distribution/update.json ios/distribution/source.json ios/distribution/source-cn.json ios/distribution/source-cn-backup.json
   if git -C "$release_worktree" diff --cached --quiet; then
     echo "Stable feeds already match $release_tag."
     exit 0
   fi
-  GIT_AUTHOR_NAME='OOIUa' GIT_AUTHOR_EMAIL='79910828+OOIUa@users.noreply.github.com' \
-    GIT_COMMITTER_NAME='OOIUa' GIT_COMMITTER_EMAIL='79910828+OOIUa@users.noreply.github.com' \
     git -C "$release_worktree" \
     commit -m "Update distribution feeds for $release_tag"
   if git -C "$release_worktree" push origin HEAD:main; then

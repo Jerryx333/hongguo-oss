@@ -142,8 +142,8 @@ def make_documents(config: dict, actual: dict, published_at: str, tag: str | Non
     beta = release_tag != f"v{version}"
     assets = f"https://github.com/{repository}/releases/download/{release_tag}/"
     download = assets + f"Hongguo-iOS-{version}-unsigned.ipa"
-    source_base = assets if beta else f"https://raw.githubusercontent.com/{repository}/main/distribution/"
-    icon_url = f"https://raw.githubusercontent.com/{repository}/{release_tag}/distribution/icon.png"
+    source_base = assets if beta else f"https://raw.githubusercontent.com/{repository}/main/ios/distribution/"
+    icon_url = f"https://raw.githubusercontent.com/{repository}/{release_tag}/ios/distribution/icon.png"
     mirrors = {name: prefix + download for name, prefix in MIRRORS.items()}
     update = {"version": version, "build": config["build"], "minimumOSVersion": config["minimumOSVersion"],
               "releaseNotes": config["releaseNotes"], "publishedAt": published_at, "downloadURL": download,
