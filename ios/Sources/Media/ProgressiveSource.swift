@@ -40,6 +40,7 @@ actor ProgressiveSource {
     private var prefetchBlocksRemaining: Int?
     private var prefetching = false
     private var indexBytes = 0
+    private var firstMediaRange: Range<Int>?
     private let streamControl = MediaRangeHTTP.StreamControl()
     private var sampleMemory: [Int: Data] = [:]
     private var sampleOrder: [Int] = []
@@ -146,6 +147,7 @@ actor ProgressiveSource {
             if (try? await cache.store(bytes, key: key, block: index)) == true { noteStored(index) }
         }
         plan = descriptor
+        firstMediaRange = media.first(where: { !$0.isEmpty })
         startTransferIfNeeded()
         if let probe = descriptor.probe, let key = descriptor.key {
             let cipher = try await raw(at: probe.offset, count: probe.size)
@@ -165,7 +167,25 @@ actor ProgressiveSource {
         report()
     }
 
-    func hasDownloadedBeyondIndex() -> Bool { metrics().availableBytes > indexBytes }
+    func prefetchEpisodePrefix() async throws {
+        guard let media = firstMediaRange else { return }
+        let size = ProgressiveCache.blockSize
+        let first = media.lowerBound / size
+        let end = min(first + 3, (media.upperBound - 1) / size + 1)
+        let missing = (first..<end).filter { !available.contains($0) }.prefix(2)
+        for index in missing {
+            do { _ = try await block(index) }
+            catch {
+                try Task.checkCancellation()
+                break // Keep the validated index if this optional range is unavailable.
+            }
+        }
+    }
+
+    func takeoverReadiness() -> (bytes: Int, beyondIndex: Bool) {
+        let bytes = metrics().availableBytes
+        return (bytes, bytes > indexBytes)
+    }
 
     func setPrefetchDownloadAllowed(_ allowed: Bool) {
         guard prefetching, !closed else { return }

@@ -551,13 +551,15 @@ final class FeedPreview: ObservableObject {
                 self.setForegroundReady(false)
             }
         })
-        observations.append(player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, change in
+        observations.append(player.observe(\.timeControlStatus, options: [.initial, .old, .new]) { [weak self] player, change in
+            let isInitial = change.oldValue == nil
             let playbackStarted = change.newValue == .playing
             let observedAt = ProcessInfo.processInfo.systemUptime
             Task { @MainActor in
                 guard let self, self.ticket == ticket else { return }
                 let waiting = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
                 if self.buffering != waiting { self.buffering = waiting }
+                guard !isInitial else { return }
                 if playbackStarted {
                     self.measurement?.playing(at: observedAt)
                     if Self.probeEnabled, self.probePlaying == nil { self.probePlaying = observedAt }

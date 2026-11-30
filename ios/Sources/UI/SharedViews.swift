@@ -169,14 +169,15 @@ struct LoadMoreView: View {
     var delaysLoading = false
     let action: () -> Void
     var body: some View {
+        let reachedEnd = !loader.hasMore && !loader.dramas.isEmpty
         VStack(spacing: 0) {
-            if delaysLoading {
+            if delaysLoading && (loader.isLoading || (loader.error == nil && !reachedEnd)) {
                 DelayedLoading(waiting: loader.isLoading, announcement: "正在寻找好故事") { progress }
             }
             if loader.isLoading && !delaysLoading { progress }
             else if !loader.isLoading, let error = loader.error { FailureView(message: error, retry: action) }
             else if loader.hasMore && !delaysLoading { ProgressView().frame(maxWidth: .infinity).padding(20) }
-            else if !loader.isLoading && !loader.hasMore && !loader.dramas.isEmpty { Text("已经看到最后一部了").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(20) }
+            else if !loader.isLoading && reachedEnd { Text("已经看到最后一部了").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(20) }
         }
     }
 

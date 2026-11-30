@@ -17,6 +17,9 @@ struct SwipeTiming: Codable, Identifiable, Sendable {
     var quality: String?
     var networkProtocol: String?
     var reusedConnection: Bool?
+    var takeover: String?
+    var handoffWaitMS: Int?
+    var readyBytes: Int?
 
     static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     static func ms(_ seconds: TimeInterval?) -> Int? {
@@ -25,6 +28,11 @@ struct SwipeTiming: Codable, Identifiable, Sendable {
     static func text(_ value: Int?) -> String { value.map { "\($0) ms" } ?? "—" }
 
     var summary: String { "\(kind) · \(mode) · 首帧 \(Self.text(frameMS)) · 播放 \(Self.text(playingMS))" }
+    var handoffSummary: String? {
+        guard let takeover else { return nil }
+        let bytes = readyBytes.map { "\($0.formatted()) B" } ?? "—"
+        return "接管 \(takeover) · 等待后台 \(Self.text(handoffWaitMS)) · 已就绪 \(bytes)"
+    }
     var stages: String {
         let connection = reusedConnection.map { $0 ? " · 连接复用" : " · 新连接" } ?? ""
         return "详情 \(Self.text(detailMS)) · 地址 \(Self.text(addressMS)) · 线路 \(Self.text(routeMS)) · 索引 \(Self.text(indexMS)) · 首块 \(Self.text(blockMS)) · 首字节 \(Self.text(firstByteMS)) · 画质 \(quality ?? "—") · \(networkProtocol ?? "—")\(connection)"
@@ -109,6 +117,16 @@ final class SwipeMeasurement {
         publish()
     }
 
+    func handoffWait(_ elapsed: TimeInterval) {
+        entry.handoffWaitMS = SwipeTiming.ms(elapsed)
+    }
+
+    func takeover(_ mode: String, readyBytes: Int?) {
+        entry.takeover = mode
+        entry.readyBytes = readyBytes
+        if entry.handoffWaitMS == nil { entry.handoffWaitMS = 0 }
+    }
+
     func playing(at time: TimeInterval = SwipeTiming.now) {
         guard entry.playingMS == nil else { return }
         entry.playingMS = SwipeTiming.ms(time - started)
@@ -134,7 +152,10 @@ struct SwipeTimingView: View {
                 Text(statistics("开始播放", store.entries.compactMap(\.playingMS)))
                 Toggle("在播放页显示最近一次耗时", isOn: $showOverlay)
                 Button("复制最近记录") {
-                    UIPasteboard.general.string = store.entries.map { "\($0.date.formatted()) · \($0.summary)\n\($0.stages)" }.joined(separator: "\n\n")
+                    UIPasteboard.general.string = store.entries.map {
+                        ["\($0.date.formatted()) · \($0.summary)", $0.handoffSummary, $0.stages]
+                            .compactMap { $0 }.joined(separator: "\n")
+                    }.joined(separator: "\n\n")
                 }.disabled(store.entries.isEmpty)
                 Button("清空记录", role: .destructive) { store.clear() }.disabled(store.entries.isEmpty)
             }
@@ -142,6 +163,7 @@ struct SwipeTimingView: View {
                 ForEach(store.entries) { entry in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(entry.summary)
+                        if let handoff = entry.handoffSummary { Text(handoff) }
                         Text(entry.stages).foregroundStyle(.secondary)
                         Text(entry.date.formatted()).foregroundStyle(.secondary)
                     }.font(.footnote)

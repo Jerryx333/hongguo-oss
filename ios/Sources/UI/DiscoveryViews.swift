@@ -230,9 +230,10 @@ private struct ImmersiveFeed: View {
                         VStack(spacing: 0) {
                             if !loader.isLoading, let banner {
                                 endBanner(banner)
-                            }
-                            DelayedLoading(waiting: loader.error == nil && loader.isLoading, announcement: "正在加载更多") {
-                                endBanner(("正在加载更多…", nil, {}))
+                            } else {
+                                DelayedLoading(waiting: loader.error == nil && loader.isLoading, announcement: "正在加载更多") {
+                                    endBanner(("正在加载更多…", nil, {}))
+                                }
                             }
                         }.padding(.top, insets.top + 64)
                     }
@@ -328,9 +329,10 @@ private struct ImmersiveFeed: View {
                     Text(loader.error ?? "这一组暂时没有剧集").font(.subheadline).foregroundStyle(.white).multilineTextAlignment(.center)
                     Button("重新加载") { load(true) }.buttonStyle(.bordered).tint(.white)
                 }.padding(24)
-            }
-            DelayedLoading(waiting: loader.isLoading, announcement: "正在准备推荐") {
-                HStack(spacing: 12) { ProgressView().tint(.white); Text("正在准备推荐…").font(.subheadline).foregroundStyle(.white.opacity(0.8)) }
+            } else {
+                DelayedLoading(waiting: loader.isLoading, announcement: "正在准备推荐") {
+                    HStack(spacing: 12) { ProgressView().tint(.white); Text("正在准备推荐…").font(.subheadline).foregroundStyle(.white.opacity(0.8)) }
+                }
             }
         }
     }
@@ -382,8 +384,8 @@ private struct ImmersivePage: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false)
             }
             if active && !preview.failed && !preview.ended && !preview.paused {
-                DelayedLoading(waiting: !preview.rendered || preview.buffering) {
-                    ProgressView().tint(.white).accessibilityLabel("正在加载")
+                DelayedLoading(waiting: !preview.rendered || preview.buffering, announcement: nil) {
+                    ProgressView().tint(.white).accessibilityHidden(true)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
@@ -418,13 +420,15 @@ private struct ImmersivePage: View {
                 Button { playFull() } label: {
                     ZStack {
                         HStack(spacing: 6) {
-                            HStack(spacing: 0) {
-                                Image(systemName: continues ? "forward.end.fill" : "play.fill")
-                                    .opacity(model.openingDramaID == drama.id ? 0 : 1)
-                                DelayedLoading(waiting: model.openingDramaID == drama.id, announcement: nil) {
-                                    ProgressView().tint(.white).accessibilityHidden(true)
+                            Image(systemName: continues ? "forward.end.fill" : "play.fill")
+                                .opacity(model.openingDramaID == drama.id ? 0 : 1)
+                                .overlay {
+                                    if model.openError == nil {
+                                        DelayedLoading(waiting: model.openingDramaID == drama.id, announcement: nil) {
+                                            ProgressView().tint(.white).accessibilityHidden(true)
+                                        }
+                                    }
                                 }
-                            }
                             Text(continues ? "继续播放" : "立即播放").font(.system(size: 15, weight: .semibold))
                             if let next = continueEpisode { Text(verbatim: "· 第 \(next.index) 集").font(.system(size: 14)).foregroundStyle(.white.opacity(0.85)) }
                             else if drama.episodeCount > 0 { Text(verbatim: "· 全 \(drama.episodeCount) 集").font(.system(size: 14)).foregroundStyle(.white.opacity(0.75)) }
@@ -508,21 +512,28 @@ struct DiscoverView: View {
     private var filterSheet: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 23) {
-                    DelayedLoading(waiting: filtersLoading, announcement: "正在读取筛选条件") { ProgressView("正在读取筛选条件…") }
-                    if let filtersError { FailureView(message: filtersError) { Task { await loadFilters() } } }
-                    ForEach(groups, id: \.id) { group in
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(group.name).font(.headline).foregroundStyle(model.appearance.ink)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ChoiceChip(title: "全部", selected: draft[group.id] == nil) { draft.removeValue(forKey: group.id) }
-                                    ForEach(group.options.filter { !$0.id.isEmpty }, id: \.id) { option in ChoiceChip(title: option.name, selected: draft[group.id] == option.id) { if draft[group.id] == option.id { draft.removeValue(forKey: group.id) } else { draft[group.id] = option.id } } }
+                VStack(alignment: .leading, spacing: 0) {
+                    if filtersError == nil {
+                        DelayedLoading(waiting: filtersLoading, announcement: "正在读取筛选条件") {
+                            ProgressView("正在读取筛选条件…")
+                                .padding(.bottom, !groups.isEmpty || !filtersLoading ? 23 : 0)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 23) {
+                        if let filtersError { FailureView(message: filtersError) { Task { await loadFilters() } } }
+                        ForEach(groups, id: \.id) { group in
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(group.name).font(.headline).foregroundStyle(model.appearance.ink)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ChoiceChip(title: "全部", selected: draft[group.id] == nil) { draft.removeValue(forKey: group.id) }
+                                        ForEach(group.options.filter { !$0.id.isEmpty }, id: \.id) { option in ChoiceChip(title: option.name, selected: draft[group.id] == option.id) { if draft[group.id] == option.id { draft.removeValue(forKey: group.id) } else { draft[group.id] = option.id } } }
+                                    }
                                 }
                             }
                         }
+                        if groups.isEmpty && !filtersLoading && filtersError == nil { Text("当前类型暂无更多筛选条件。").foregroundStyle(model.appearance.muted) }
                     }
-                    if groups.isEmpty && !filtersLoading && filtersError == nil { Text("当前类型暂无更多筛选条件。").foregroundStyle(model.appearance.muted) }
                 }.padding(20)
             }.appBackground(model.appearance).navigationTitle("筛选").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { filtersVisible = false } } }

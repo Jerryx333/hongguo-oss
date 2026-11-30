@@ -273,10 +273,9 @@ struct PlayerScreen: View {
                     Image(uiImage: frame).resizable().scaledToFit().accessibilityHidden(true)
                 }
             }
-            .opacity(revealedPlayID == session.playID ? 0 : 1)
-            .onChange(of: session.rendered, initial: true) { _, rendered in
-                guard rendered else { return }
-                let ticket = session.playID
+            .opacity(session.stopped || revealedPlayID == session.playID ? 0 : 1)
+            .onChange(of: session.rendered && !session.stopped ? session.playID : nil, initial: true) { _, ticket in
+                guard let ticket else { return }
                 withAnimation(.easeOut(duration: 0.24), completionCriteria: .removed) {
                     revealedPlayID = ticket
                 } completion: {
@@ -381,8 +380,8 @@ struct PlayerScreen: View {
 
     private var playbackStatus: some View {
         VStack(spacing: 0) {
-            if !session.pausedByUser {
-                DelayedLoading(waiting: !session.rendered && (session.preparing || session.player != nil),
+            if !session.rendered && !session.pausedByUser && session.endMessage == nil {
+                DelayedLoading(waiting: session.preparing || session.player != nil,
                                announcement: "正在准备首帧") {
                     preparationPanel
                 }.id(session.playID)
@@ -394,9 +393,9 @@ struct PlayerScreen: View {
                             .background(.black.opacity(0.3), in: Circle())
                     }.buttonStyle(.plain).accessibilityLabel("继续播放")
                 }
-                if !session.pausedByUser {
-                    DelayedLoading(waiting: session.rendered && session.buffering) {
-                        ProgressView().tint(.white).scaleEffect(1.4).accessibilityLabel("正在加载")
+                if session.rendered && !session.pausedByUser && session.endMessage == nil {
+                    DelayedLoading(waiting: session.buffering, announcement: nil) {
+                        ProgressView().tint(.white).scaleEffect(1.4).accessibilityHidden(true)
                     }.id(session.playID)
                 }
             }

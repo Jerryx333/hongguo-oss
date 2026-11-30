@@ -79,11 +79,13 @@ struct RootView: View {
             if model.openingDramaID != nil {
                 Color.clear.ignoresSafeArea().contentShape(Rectangle())
             }
-            DelayedLoading(waiting: model.openingDramaID != nil, announcement: "正在获取选集") {
-                ZStack {
-                    Color.black.opacity(0.12).ignoresSafeArea()
-                    ProgressView("正在获取选集…").padding(23)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 19))
+            if model.openError == nil {
+                DelayedLoading(waiting: model.openingDramaID != nil, announcement: "正在获取选集") {
+                    ZStack {
+                        Color.black.opacity(0.12).ignoresSafeArea()
+                        ProgressView("正在获取选集…").padding(23)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 19))
+                    }
                 }
             }
         }

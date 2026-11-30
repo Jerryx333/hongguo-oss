@@ -79,6 +79,7 @@ final class PlayerSession: ObservableObject {
         let index: Int
         var entry: PrefetchedTrack?
         var task: Task<Void, Never>?
+        var prefixPending = false
 
         init(index: Int, entry: PrefetchedTrack?) {
             self.index = index
@@ -103,7 +104,7 @@ final class PlayerSession: ObservableObject {
     private var observations: [NSKeyValueObservation] = []
     private var notifications: [NSObjectProtocol] = []
     private var lastForegroundMiss = -Double.infinity
-    private var stopped = false
+    private(set) var stopped = false
     private var lastSave = Date.distantPast
     private var resumeAfterGesture = false
     /// Set by the player screen: episode changes slide like a page instead of cutting. Cleared on stop to break the cycle.
@@ -223,7 +224,7 @@ final class PlayerSession: ObservableObject {
         }
         let handoff = !recovering && nextPreparation?.index == target ? nextPreparation : nil
         if handoff != nil { nextPreparation = nil }
-        let hadIndex = handoff?.entry?.source != nil
+        let indexedSource = handoff?.entry?.source
         let candidate = prefetched.removeValue(forKey: target)
         let cached = recovering ? nil : candidate.flatMap { $0.deadline > Date() ? $0 : nil }
         let wasPrerolled = ready?.player === prerolledPlayer && prerolledPlayer != nil
@@ -237,7 +238,7 @@ final class PlayerSession: ObservableObject {
         let saved = startAt ?? (recordsLocalHistory ? app.library.progress(for: seriesID).flatMap { $0.episodeID == nextEpisode.id ? $0.position : nil } : nil) ?? 0
         position = saved; duration = 0; previewPosition = saved
         preparing = ready == nil
-        stage = ready != nil ? "已读取缓存" : hadIndex ? "边下边播" : handoff != nil || cached != nil ? "正在准备播放" : "正在获取播放地址"
+        stage = ready != nil ? "已读取缓存" : indexedSource != nil ? "边下边播" : handoff != nil || cached != nil ? "正在准备播放" : "正在获取播放地址"
         progress = ready == nil ? 0 : 1; error = nil
         rendered = false; endMessage = nil; holding = false; videoSize = .zero; scrubbing = false; pausedByUser = false; finished = false
         lastForegroundMiss = -.infinity
@@ -248,10 +249,11 @@ final class PlayerSession: ObservableObject {
             timing?.prepared(mode: wasPrerolled ? "prerolled" : "prefetched", quality: ready.track.definition,
                 address: ready.addressTime, media: ready.startupTiming)
             currentURL = ready.url
-            install(item: item, startAt: saved, ticket: ticket, prepared: ready.player, local: true)
             handoff?.cancel()
-            reportTakeover(.local, track: ready.track)
+            timing?.takeover(Takeover.local.rawValue, readyBytes: Self.localBytes(ready.url))
             recordLocalBytes(ready.url)
+            reportTakeover(.local, track: ready.track)
+            install(item: item, startAt: saved, ticket: ticket, prepared: ready.player, local: true)
             startWarmup()
             return
         }
@@ -272,13 +274,16 @@ final class PlayerSession: ObservableObject {
                                         startAt: saved, ticket: ticket, useRememberedRoute: false)
                     return
                 }
+                let readiness = await indexedSource?.takeoverReadiness()
                 if let handoff {
                     // The address/index task outlives the warmup observer when its episode is selected.
+                    let waitStarted = SwipeTiming.now
                     await withTaskCancellationHandler {
                         await handoff.task?.value
                     } onCancel: {
                         Task { @MainActor in handoff.cancel() }
                     }
+                    timing?.handoffWait(SwipeTiming.now - waitStarted)
                     if Task.isCancelled {
                         await handoff.entry?.source?.close()
                         throw CancellationError()
@@ -288,10 +293,11 @@ final class PlayerSession: ObservableObject {
                 if let prepared, let source = prepared.source {
                     self.stage = "边下边播"
                     do {
-                        let mode = await source.hasDownloadedBeyondIndex() ? Takeover.partial : .index
+                        let mode = readiness.map { $0.beyondIndex ? Takeover.partial : .index } ?? .cold
                         try Task.checkCancellation()
-                        self.reportTakeover(hadIndex ? mode : .cold, track: prepared.track)
-                        timing?.prepared(mode: hadIndex ? "prefetched" : "cold", quality: prepared.track.definition,
+                        self.reportTakeover(mode, track: prepared.track)
+                        timing?.takeover(mode.rawValue, readyBytes: readiness?.bytes ?? 0)
+                        timing?.prepared(mode: indexedSource != nil ? "prefetched" : "cold", quality: prepared.track.definition,
                             address: prepared.addressTime, media: await source.startupTiming)
                         try await self.installProgressive(source: source, track: prepared.track, report: report, startAt: saved, ticket: ticket)
                         return
@@ -336,6 +342,7 @@ final class PlayerSession: ObservableObject {
                 throw CancellationError()
             }
             timing?.prepared(mode: "prefetched", quality: track.definition, address: addressTime)
+            timing?.takeover(Takeover.local.rawValue, readyBytes: Self.localBytes(url))
             currentURL = url; progress = 1
             reportTakeover(.local, track: track)
             recordLocalBytes(url)
@@ -345,6 +352,7 @@ final class PlayerSession: ObservableObject {
             let route = useRememberedRoute ? Self.routes[detail.drama.id] : nil
             let preferred = track.preferringRoute(route)
             reportTakeover(.cold, track: track)
+            timing?.takeover(Takeover.cold.rawValue, readyBytes: 0)
             let source = try await ProgressiveSource.open(track: preferred, episodeID: episodeID, cache: blockCache,
                 preferPrimary: !useRememberedRoute || (route != nil && preferred.url.host?.lowercased() == route),
                 useRememberedRoute: useRememberedRoute, progress: report)
@@ -354,10 +362,14 @@ final class PlayerSession: ObservableObject {
         }
     }
 
+    private static func localBytes(_ url: URL) -> Int? {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+    }
+
     private func recordLocalBytes(_ url: URL) {
         #if DEBUG && targetEnvironment(simulator)
         guard Self.switchProbeEnabled else { return }
-        probeBytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        probeBytes = Self.localBytes(url) ?? 0
         #endif
     }
 
@@ -418,7 +430,7 @@ final class PlayerSession: ObservableObject {
             Task { @MainActor in guard let self, self.playID == ticket, size.width > 0, size.height > 0 else { return }; self.videoSize = size }
         })
         observations.append(next.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, change in
-            let playedAt = change.newValue == .playing ? SwipeTiming.now : nil
+            let playedAt = change.newValue == .playing || player.timeControlStatus == .playing ? SwipeTiming.now : nil
             Task { @MainActor in
                 guard let self, self.playID == ticket else { return }
                 if let playedAt { self.measurement?.playing(at: playedAt) }
@@ -505,6 +517,7 @@ final class PlayerSession: ObservableObject {
         guard let player, error == nil, !recoveryPending else { return }
         let waiting = player.timeControlStatus == .waitingToPlayAtSpecifiedRate && !pausedByUser && !finished && !scrubbing && !seeking && !resumeAfterGesture
         let uptime = ProcessInfo.processInfo.systemUptime
+        if player.timeControlStatus == .playing { measurement?.playing(at: uptime) }
         let current = player.currentTime().seconds
         let offset = current.isFinite ? current : position
         if waiting, stallStart == nil {
@@ -569,6 +582,7 @@ final class PlayerSession: ObservableObject {
         guard ticket == playID, !rendered, let player, !stopped else { return }
         fadingFrame = transitionFrame
         rendered = true; buffering = false
+        if player.timeControlStatus == .playing { measurement?.playing() }
         measurement?.frame(at: time)
         #if DEBUG && targetEnvironment(simulator)
         if Self.switchProbeEnabled { probeFirstFrameAt = time }
@@ -635,13 +649,14 @@ final class PlayerSession: ObservableObject {
     }
     func releaseGesture() {
         let resume = resumeAfterGesture; resumeAfterGesture = false
-        if rendered, transitionFrame !== fadingFrame { transitionFrame = nil }
+        if rendered { transitionFrame = nil }
         guard resume, !stopped, !finished, error == nil, player != nil else { return }
         endMessage = nil; currentStream?.resume(); setRate(app.speed)
     }
     func retry() { load(index: index, startAt: position) }
     func suspend() {
         resumeAfterGesture = false; pause(); saveProgress(flush: true); cancelWarm()
+        transitionFrame = nil; fadingFrame = nil
         if preparing { requestTask?.cancel(); playID = UUID(); preparing = false; error = "播放准备已暂停，回到前台后可重试。" }
     }
     func setForegroundReadAhead(_ allowed: Bool) {
@@ -685,6 +700,7 @@ final class PlayerSession: ObservableObject {
         let deadline = track.prefetchDeadline()
         let addressTime = SwipeTiming.now - addressStarted
         let source = try? await openIndex(track: track, episodeID: episodeID, seriesID: seriesID, cache: .shared)
+        if let source { try? await source.prefetchEpisodePrefix() }
         guard !Task.isCancelled, deadline > Date() else { await source?.close(); return }
         clearDetailSeed()
         detailSeed = (seriesID, episodeID, PrefetchedTrack(track: track, deadline: deadline, source: source, addressTime: addressTime))
@@ -744,6 +760,7 @@ final class PlayerSession: ObservableObject {
                 let source = try await Self.openIndex(track: entry.track, episodeID: episodeID, seriesID: seriesID, cache: cache)
                 guard !Task.isCancelled else { await source.close(); return }
                 entry.source = source
+                preparation.prefixPending = true
                 preparation.entry = entry
             } catch {
                 // The selected address remains usable when index preparation fails.
@@ -753,6 +770,11 @@ final class PlayerSession: ObservableObject {
             guard let self, let preparation else { return }
             await preparation.task?.value
             guard !Task.isCancelled, self.nextPreparation === preparation else { return }
+            if preparation.prefixPending, let source = preparation.entry?.source {
+                try? await source.prefetchEpisodePrefix()
+                preparation.prefixPending = false
+            }
+            guard !Task.isCancelled, self.nextPreparation === preparation else { return }
             self.updateWarmDownload()
             do { try await self.warmNext(preparation, episodeID: episodeID) }
             catch {}
@@ -760,7 +782,7 @@ final class PlayerSession: ObservableObject {
     }
 
     private func updateWarmDownload() {
-        guard let source = nextPreparation?.entry?.source else { return }
+        guard let preparation = nextPreparation, !preparation.prefixPending, let source = preparation.entry?.source else { return }
         let now = player?.currentTime().seconds ?? .nan
         let ahead = player?.currentItem?.loadedTimeRanges.map { $0.timeRangeValue }.first {
             $0.start.seconds <= now && CMTimeRangeGetEnd($0).seconds >= now
@@ -905,6 +927,7 @@ final class PlayerSession: ObservableObject {
         guard !stopped else { return }
         saveProgress(flush: true); finishStall(action: "关闭播放器")
         stopped = true; onSlide = nil; resumeAfterGesture = false
+        transitionFrame = nil; fadingFrame = nil
         requestTask?.cancel(); requestTask = nil
         cancelWarm(); cancelEpisodeAddresses(); prefetched.removeAll()
         playID = UUID(); releasePlayer()
