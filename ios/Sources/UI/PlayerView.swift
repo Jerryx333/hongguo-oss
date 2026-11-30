@@ -252,8 +252,16 @@ struct PlayerScreen: View {
                 }
             }
             // Fade the picture in once its first frame is on screen instead of popping from black; cover instantly on switch.
-            Color.black.opacity(session.rendered ? 0 : 1).animation(session.rendered ? Animation.easeOut(duration: 0.24) : nil, value: session.rendered)
-            if !session.rendered && (dragging || sliding) { EpisodePlaceholder(number: session.episode.index, title: session.detail.drama.title) }
+            ZStack {
+                Color.black
+                if let frame = session.transitionFrame {
+                    Image(uiImage: frame).resizable().scaledToFit().accessibilityHidden(true)
+                } else if dragging || sliding {
+                    EpisodePlaceholder(number: session.episode.index, title: session.detail.drama.title)
+                }
+            }
+            .opacity(session.rendered ? 0 : 1)
+            .animation(session.rendered ? .easeOut(duration: 0.24) : nil, value: session.rendered)
             if surface.pipActive {
                 VStack(spacing: 10) { Image(systemName: "pip").font(.system(size: 34)); Text("正在小窗播放").font(.subheadline) }.foregroundStyle(.white.opacity(0.6))
             }
@@ -261,7 +269,14 @@ struct PlayerScreen: View {
     }
 
     private func neighbourPage(_ index: Int) -> some View {
-        ZStack { Color.black; EpisodePlaceholder(number: session.detail.episodes[index].index, title: session.detail.drama.title) }
+        ZStack {
+            Color.black
+            if sliding, slideTarget == index, let frame = session.transitionFrame {
+                Image(uiImage: frame).resizable().scaledToFit().accessibilityHidden(true)
+            } else {
+                EpisodePlaceholder(number: session.detail.episodes[index].index, title: session.detail.drama.title)
+            }
+        }
     }
 
     private func dragChanged(_ translation: CGFloat) {

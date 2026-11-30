@@ -34,6 +34,22 @@ private final class RouteTimings: @unchecked Sendable {
     }
 }
 
+private final class PlaybackRun: @unchecked Sendable {
+    private let lock = NSLock()
+    private var began = false
+    private var reachedEnd = false
+    private var waits = 0
+
+    func didDecode() { lock.lock(); began = true; lock.unlock() }
+    func didEnd() { lock.lock(); reachedEnd = true; lock.unlock() }
+    func enteredWaiting() { lock.lock(); if began && !reachedEnd { waits += 1 }; lock.unlock() }
+    func snapshot() -> (ended: Bool, waits: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (reachedEnd, waits)
+    }
+}
+
 @main struct LiveProgressiveSmoke {
     static func main() async {
         var stage = "initializing"
@@ -74,38 +90,23 @@ private final class RouteTimings: @unchecked Sendable {
             print("episode=\(requested) definition=\(track.definition)")
             let source = try await ProgressiveSource.open(track: track, episodeID: requested,
                 cache: ProgressiveCache(root: cacheRoot), routeTiming: { timings.record($0, $1) })
-            playback = await ProgressivePlayback.make(source: source)
+            playback = try await ProgressivePlayback.make(source: source)
             guard let playback else { throw MediaError.unavailable }
             let initial = await source.metrics()
             print("encrypted=\(track.encrypted) total_bytes=\(initial.length) index_network_bytes=\(initial.networkBytes)")
             stage = "decode"
-            let tracks = try await playback.asset.load(.tracks)
-            let reader = try AVAssetReader(asset: playback.asset)
-            reader.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: 3, preferredTimescale: 600))
-            var video: AVAssetReaderTrackOutput?, audio: AVAssetReaderTrackOutput?
-            for item in tracks {
-                if item.mediaType == .video && video == nil {
-                    let output = AVAssetReaderTrackOutput(track: item, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA])
-                    reader.add(output); video = output
-                } else if item.mediaType == .audio && audio == nil {
-                    let output = AVAssetReaderTrackOutput(track: item, outputSettings: [AVFormatIDKey:kAudioFormatLinearPCM])
-                    reader.add(output); audio = output
-                }
+            let fullSpeed = CommandLine.arguments.contains("--1x")
+            let playbackResult = try await play(url: playback.url, fullSpeed: fullSpeed) { decoded in
+                print(String(format: "first_frame_ms=%.1f track_to_frame_ms=%.1f", (decoded - started) * 1_000, (decoded - trackStarted) * 1_000))
+                let firstFrame = await source.metrics()
+                print("first_frame_network_bytes=\(firstFrame.networkBytes) fraction=\(Double(firstFrame.networkBytes) / Double(firstFrame.length))")
+                print("first_frame_before_download=\(firstFrame.availableBytes < firstFrame.length)")
             }
-            guard let video, reader.startReading(), let first = video.copyNextSampleBuffer(), CMSampleBufferGetImageBuffer(first) != nil else { throw MediaError.unavailable }
-            let decoded = ProcessInfo.processInfo.systemUptime
-            print(String(format: "first_frame_ms=%.1f track_to_frame_ms=%.1f", (decoded - started) * 1_000, (decoded - trackStarted) * 1_000))
-            let firstFrame = await source.metrics()
-            print("first_frame_network_bytes=\(firstFrame.networkBytes) fraction=\(Double(firstFrame.networkBytes) / Double(firstFrame.length))")
-            print("first_frame_before_download=\(firstFrame.availableBytes < firstFrame.length)")
-            var frames = 1, buffers = 0, videoDone = false, audioDone = audio == nil
-            while !videoDone || !audioDone {
-                if !videoDone { if video.copyNextSampleBuffer() != nil { frames += 1 } else { videoDone = true } }
-                if !audioDone { if audio?.copyNextSampleBuffer() != nil { buffers += 1 } else { audioDone = true } }
-            }
-            guard reader.status == .completed, frames > 1, audio == nil || buffers > 0 else { throw MediaError.unavailable }
+            let decoded = playbackResult.firstFrame
+            print("actual_1x_wait_count=\(playbackResult.waits) full_episode=\(fullSpeed)")
+            guard !fullSpeed || playbackResult.waits == 0 else { throw MediaError.transport }
             stage = "continuous-download"
-            let duration = try await playback.asset.load(.duration).seconds
+            let duration = playbackResult.duration
             guard duration.isFinite, duration > 0 else { throw MediaError.invalidMedia }
             let deadline = started + 120
             var timing = await source.downloadTiming()
@@ -128,7 +129,7 @@ private final class RouteTimings: @unchecked Sendable {
                          (completed - started) * 1_000, waits, waitSeconds * 1_000))
             playback.close()
             await source.close()
-            print("PASS live progressive: video_frames=\(frames), audio_buffers=\(buffers)")
+            print("PASS live progressive playback")
         } catch {
             print("FAIL progressive: stage=\(stage) kind=\(String(reflecting: type(of: error)))")
             exit(1)
@@ -155,21 +156,14 @@ private final class RouteTimings: @unchecked Sendable {
                 let switchStart = usePrefetch ? clock.now : addressStart
                 do {
                     guard !usePrefetch || deadline > Date() else { throw MediaError.unavailable }
-                    let playback = await ProgressivePlayback.make(source: source)
+                    let playback = try await ProgressivePlayback.make(source: source)
                     defer { playback.close() }
                     if usePrefetch { await source.activate(readAhead: true, progress: { _, _ in }) }
+                    let preparedPlayer = usePrefetch ? try await preroll(url: playback.url) : nil
+                    let switchStart = usePrefetch ? clock.now : switchStart
                     let frameStart = clock.now
-                    let tracks = try await playback.asset.loadTracks(withMediaType: .video)
-                    guard let video = tracks.first else { throw MediaError.invalidMedia }
-                    let reader = try AVAssetReader(asset: playback.asset)
-                    let output = AVAssetReaderTrackOutput(track: video, outputSettings: [
-                        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-                    ])
-                    reader.add(output)
-                    guard reader.startReading(), let first = output.copyNextSampleBuffer(),
-                          CMSampleBufferGetImageBuffer(first) != nil else { throw MediaError.invalidMedia }
+                    _ = try await play(url: playback.url, prepared: preparedPlayer)
                     let frame = clock.now
-                    reader.cancelReading()
                     if index > 0 {
                         let route = timing.elapsed(0) * 1_000
                         let indexTime = timing.elapsed(1) * 1_000
@@ -188,6 +182,70 @@ private final class RouteTimings: @unchecked Sendable {
             }
         }
         print("PASS live episode switches")
+    }
+
+    @MainActor private static func preroll(url: URL) async throws -> AVPlayer {
+        let player = AVPlayer(playerItem: AVPlayerItem(url: url))
+        player.isMuted = true
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(15)
+        while player.status != .readyToPlay {
+            guard player.status != .failed, clock.now < deadline else { throw MediaError.unavailable }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        player.preroll(atRate: 1) { _ in }
+        while player.currentItem?.isPlaybackLikelyToKeepUp != true,
+              player.currentItem?.isPlaybackBufferFull != true, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        player.cancelPendingPrerolls()
+        return player
+    }
+
+    @MainActor private static func play(url: URL, fullSpeed: Bool = false, prepared: AVPlayer? = nil,
+                                              didDecode: (TimeInterval) async -> Void = { _ in }) async throws
+        -> (firstFrame: TimeInterval, duration: Double, waits: Int) {
+        let player = prepared ?? AVPlayer(playerItem: AVPlayerItem(url: url))
+        guard let item = player.currentItem else { throw MediaError.invalidMedia }
+        player.isMuted = true
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        item.add(output)
+        let start = ProcessInfo.processInfo.systemUptime
+        var firstFrame: TimeInterval?
+        let run = PlaybackRun()
+        let end = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { _ in
+            run.didEnd()
+        }
+        let status = player.observe(\.timeControlStatus, options: [.old, .new]) { _, change in
+            if change.newValue == .waitingToPlayAtSpecifiedRate && change.oldValue != change.newValue {
+                run.enteredWaiting()
+            }
+        }
+        player.play()
+        defer {
+            status.invalidate()
+            NotificationCenter.default.removeObserver(end)
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+        }
+        while true {
+            try await Task.sleep(for: .milliseconds(40))
+            if item.status == .failed { throw MediaError.invalidMedia }
+            let position = player.currentTime()
+            let duration = item.duration.seconds
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - start < (firstFrame == nil ? 30 : max(60, duration + 30)) else { throw MediaError.transport }
+            if firstFrame == nil, duration.isFinite, duration > 0,
+               output.copyPixelBuffer(forItemTime: position, itemTimeForDisplay: nil) != nil {
+                firstFrame = now
+                run.didDecode()
+                await didDecode(now)
+            }
+            if let firstFrame {
+                let snapshot = run.snapshot()
+                if !fullSpeed || snapshot.ended { return (firstFrame, duration, snapshot.waits) }
+            }
+        }
     }
 
     private static func milliseconds(_ duration: Duration) -> Double {

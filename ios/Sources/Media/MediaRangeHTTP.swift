@@ -32,20 +32,34 @@ actor MediaRangeSession {
         case finished(Int, Result<MediaRangeReply, Error>)
     }
 
-    func bootstrap(_ range: Range<Int>, bounded: Bool = false, timing: @escaping @Sendable (Int, TimeInterval?) -> Void) async throws -> MediaRangeReply {
+    func bootstrap(_ range: Range<Int>, bounded: Bool = false, preferPrimary: Bool = false, timing: @escaping @Sendable (Int, TimeInterval?) -> Void) async throws -> MediaRangeReply {
         if urls.count == 1 {
             let reply = try await read(range, attempts: bounded ? 1 : 5)
             timing(0, reply.firstByteAt - reply.startedAt)
             return reply
         }
+        if preferPrimary {
+            var last: Error = MediaError.transport
+            for (index, url) in urls.enumerated() {
+                do {
+                    let reply = try await MediaRangeHTTP.fetch(url, range: range, configuration: configuration)
+                    timing(index, reply.firstByteAt - reply.startedAt)
+                    preferred = index; origin = index; total = reply.total; digests = reply.representationDigests
+                    return reply
+                } catch is CancellationError { throw CancellationError() }
+                catch MediaError.unavailable { stopped = true; throw MediaError.unavailable }
+                catch { last = error; timing(index, nil) }
+            }
+            throw last
+        }
         let (events, sink) = AsyncStream<ProbeEvent>.makeStream()
         let tasks = urls.enumerated().map { index, url in
             Task { [configuration] in
                 do {
-                    let reply = try await MediaRangeHTTP.fetch(url, range: range, configuration: configuration) {
+                    let reply = try await MediaRangeHTTP.fetch(url, range: range, configuration: configuration, firstByte: {
                         timing(index, $0)
                         sink.yield(.firstByte(index))
-                    }
+                    })
                     sink.yield(.finished(index, .success(reply)))
                 } catch {
                     timing(index, nil)
@@ -89,9 +103,9 @@ actor MediaRangeSession {
         probeTasks.removeAll()
     }
 
-    func stream(_ range: Range<Int>, consume: @escaping MediaRangeHTTP.ChunkConsumer) async throws {
+    func stream(_ range: Range<Int>, useBackup: Bool = false, consume: @escaping MediaRangeHTTP.ChunkConsumer) async throws {
         guard !stopped, let total else { throw MediaError.unavailable }
-        let index = preferred
+        let index = useBackup && !digests.isEmpty ? (preferred + 1) % urls.count : preferred
         let identity = digests
         let isOrigin = index == origin
         do {
@@ -102,18 +116,18 @@ actor MediaRangeSession {
                     return (isOrigin && (identity.isEmpty || actualDigests.isEmpty)) ||
                         (!common.isEmpty && common.allSatisfy { identity[$0] == actualDigests[$0] })
                 }, consume: consume)
-        } catch let error as MediaError {
-            if error == .unavailable { stopped = true }
-            if [.temporaryCDNFailure, .transport, .invalidMedia].contains(error), !digests.isEmpty, urls.count > 1 {
-                preferred = (index + 1) % urls.count
-            }
-            throw error
+            preferred = index
+        } catch MediaError.unavailable {
+            stopped = true
+            throw MediaError.unavailable
         }
     }
 
+    func selectedURL() -> URL { urls[preferred] }
+
     func read(_ range: Range<Int>, attempts: Int = 5) async throws -> MediaRangeReply {
         var index = preferred
-        var delay: UInt64 = 400_000_000
+        var delay: UInt64 = 250_000_000
         for attempt in 1...max(1, attempts) {
             try Task.checkCancellation()
             guard !stopped else { throw MediaError.unavailable }
@@ -129,7 +143,7 @@ actor MediaRangeSession {
                     index = (index + 1) % urls.count
                 }
                 try await Task.sleep(nanoseconds: delay)
-                delay = min(delay * 2, 4_000_000_000)
+                delay = 600_000_000
                 continue
             }
             try Task.checkCancellation()
@@ -169,6 +183,9 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private var session: URLSession?
     private var task: URLSessionDataTask?
     private var cancelled = false
+    private var idleTimeout = false
+    private var lastDataAt: TimeInterval = 0
+    private var idleTimer: DispatchSourceTimer?
     private var failure: Error?
     private var bytes = Data()
     private var total = 0
@@ -222,7 +239,10 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
         configuration.urlCredentialStorage = nil; configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.timeoutIntervalForRequest = 20; configuration.timeoutIntervalForResource = 60
+        configuration.timeoutIntervalForRequest = 15
+        // Use a monotonic idle deadline below. Continuous transfers have no
+        // playback-scale total deadline.
+        configuration.timeoutIntervalForResource = .greatestFiniteMagnitude
         let queue = OperationQueue(); queue.maxConcurrentOperationCount = 1
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
         self.session = session
@@ -233,8 +253,25 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
         let task = session.dataTask(with: request); self.task = task
         startedAt = ProcessInfo.processInfo.systemUptime
+        lastDataAt = startedAt
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + .seconds(15), repeating: .milliseconds(250))
+        timer.setEventHandler { [weak self] in self?.checkIdle() }
+        idleTimer = timer
+        timer.resume()
         lock.unlock(); task.resume()
     }
+    private func checkIdle() {
+        lock.lock()
+        guard let task, !cancelled, !idleTimeout, ProcessInfo.processInfo.systemUptime - lastDataAt >= 15 else {
+            lock.unlock()
+            return
+        }
+        idleTimeout = true
+        lock.unlock()
+        task.cancel()
+    }
+
     private func cancel() { lock.lock(); cancelled = true; let task = task; lock.unlock(); task?.cancel() }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
@@ -304,6 +341,7 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard failure == nil else { return }
         guard !data.isEmpty else { return }
+        lock.lock(); lastDataAt = ProcessInfo.processInfo.systemUptime; lock.unlock()
         guard data.count <= expected - received else { failure = MediaError.invalidMedia; dataTask.cancel(); return }
         if received == 0 {
             firstByteAt = ProcessInfo.processInfo.systemUptime
@@ -334,8 +372,17 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         }
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        lock.lock(); let completion = continuation; continuation = nil; let wasCancelled = cancelled; self.task = nil; lock.unlock()
+        lock.lock()
+        let completion = continuation
+        continuation = nil
+        let wasCancelled = cancelled
+        let timedOut = idleTimeout
+        self.task = nil
+        idleTimer?.cancel()
+        idleTimer = nil
+        lock.unlock()
         if wasCancelled { completion?.resume(throwing: CancellationError()) }
+        else if timedOut { completion?.resume(throwing: MediaError.temporaryCDNFailure) }
         else if let failure { completion?.resume(throwing: failure) }
         else if let error {
             let code = (error as? URLError)?.code

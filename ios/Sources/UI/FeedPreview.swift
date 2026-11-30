@@ -23,6 +23,7 @@ final class FeedPreview: ObservableObject {
     @Published private(set) var holding = false
     private(set) var detail: DramaDetail?
     private var task: Task<Void, Never>?
+    private var cacheTask: Task<Void, Never>?
     private var ticket = UUID()
     private var stream: ProgressivePlayback?
     private var pinnedURL: URL?
@@ -52,8 +53,10 @@ final class FeedPreview: ObservableObject {
                     let stream = try await ProgressivePlayback.open(track: track, episodeID: first.id) { _, _ in }
                     guard let self, self.ticket == ticket, !Task.isCancelled else { stream.close(); return }
                     self.stream = stream
-                    item = AVPlayerItem(asset: stream.asset)
-                    item.preferredForwardBufferDuration = 3
+                    self.cacheTask = Task(priority: .utility) {
+                        try? await stream.cacheCompleted(track: track, episodeID: first.id)
+                    }
+                    item = AVPlayerItem(url: stream.url)
                 }
                 guard let self, self.ticket == ticket else { return }
                 self.detail = detail
@@ -75,7 +78,7 @@ final class FeedPreview: ObservableObject {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         let player = AVPlayer(playerItem: item)
-        player.automaticallyWaitsToMinimizeStalling = stream == nil
+        player.automaticallyWaitsToMinimizeStalling = true
         observations.append(item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in guard let self, self.ticket == ticket, item.status == .failed else { return }; self.failed = true; self.stream?.pause() }
         })
@@ -109,6 +112,7 @@ final class FeedPreview: ObservableObject {
     }
 
     func stop() {
+        cacheTask?.cancel(); cacheTask = nil
         task?.cancel(); task = nil; ticket = UUID()
         observations.removeAll()
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }; endObserver = nil

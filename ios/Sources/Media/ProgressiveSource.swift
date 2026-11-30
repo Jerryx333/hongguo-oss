@@ -21,14 +21,19 @@ actor ProgressiveSource {
     private var persisted: Set<Int> = []
     private var blockReady: [Int: TimeInterval] = [:]
     private var fullyStoredAt: TimeInterval?
+    private var completionWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     private let fetch: Fetch
     private let cache: ProgressiveCache
+    private var onDemandMiss: (@Sendable () -> Void)?
     private var progress: @Sendable (String, Double) -> Void
     private var cacheKey: String?
+    private var fileType = Data()
+    private var firstBlock = Data()
     private var plan: MP4Processor.StreamPlan?
     private var memory: [Int: Data] = [:]
     private var order: [Int] = []
     private var pending: [Int: Pending] = [:]
+    private var readers: [UUID: CheckedContinuation<Data, Error>] = [:]
     private var available: Set<Int> = []
     private var readAheadAllowed = true
     private var prefetchBlocksRemaining: Int?
@@ -45,7 +50,7 @@ actor ProgressiveSource {
     }
     static func open(track: VideoTrack, episodeID: String, cache: ProgressiveCache = .shared,
                      fetch: Fetch? = nil, configuration: URLSessionConfiguration? = nil,
-                     prefetch: Bool = false,
+                     prefetch: Bool = false, preferPrimary: Bool = false,
                      bootstrapTiming: @escaping @Sendable (TimeInterval) -> Void = { _ in },
                      indexTiming: @escaping @Sendable (TimeInterval) -> Void = { _ in },
                      routeTiming: @escaping @Sendable (Int, TimeInterval?) -> Void = { _, _ in },
@@ -56,13 +61,13 @@ actor ProgressiveSource {
         let source = ProgressiveSource(cache: cache, ranges: fetch == nil ? ranges : nil, fetch: provider, progress: progress)
         return try await withTaskCancellationHandler(operation: {
             do {
-                try await source.initialize(track: track, episodeID: episodeID, prefetch: prefetch, bootstrapTiming: bootstrapTiming, indexTiming: indexTiming, routeTiming: routeTiming)
+                try await source.initialize(track: track, episodeID: episodeID, prefetch: prefetch, preferPrimary: preferPrimary, bootstrapTiming: bootstrapTiming, indexTiming: indexTiming, routeTiming: routeTiming)
                 try Task.checkCancellation()
                 return source
             } catch { await source.close(); throw error }
         }, onCancel: { Task { await source.close() } })
     }
-    private func initialize(track: VideoTrack, episodeID: String, prefetch: Bool, bootstrapTiming: @escaping @Sendable (TimeInterval) -> Void,
+    private func initialize(track: VideoTrack, episodeID: String, prefetch: Bool, preferPrimary: Bool, bootstrapTiming: @escaping @Sendable (TimeInterval) -> Void,
                             indexTiming: @escaping @Sendable (TimeInterval) -> Void,
                             routeTiming: @escaping @Sendable (Int, TimeInterval?) -> Void) async throws {
         readAheadAllowed = !prefetch
@@ -71,7 +76,7 @@ actor ProgressiveSource {
         let initial = 0..<ProgressiveCache.blockSize
         let bootstrapStarted = ProcessInfo.processInfo.systemUptime
         let first: MediaRangeReply
-        if let ranges { first = try await ranges.bootstrap(initial, bounded: prefetch, timing: routeTiming) }
+        if let ranges { first = try await ranges.bootstrap(initial, bounded: prefetch, preferPrimary: preferPrimary, timing: routeTiming) }
         else { first = try await fetch(initial) }
         bootstrapTiming(ProcessInfo.processInfo.systemUptime - bootstrapStarted)
         let indexStarted = ProcessInfo.processInfo.systemUptime
@@ -80,6 +85,7 @@ actor ProgressiveSource {
         guard first.total >= 16, first.total <= MP4Processor.maximumBytes,
               first.data.count == min(first.total, ProgressiveCache.blockSize) else { throw MediaError.invalidMedia }
         length = first.total; networkBytes = first.data.count
+        firstBlock = first.data
         remember(first.data, block: 0); available.insert(0)
         var at = 0, count = 0, moovOffset: Int?, moov = Data(), media: [Range<Int>] = [], pssh: [Int] = []
         while at < length {
@@ -91,7 +97,10 @@ actor ProgressiveSource {
             else if size == 0 { size = length - at }
             guard size >= width, size <= length - at else { throw MediaError.invalidMedia }
             let type = String(data: header.subdata(in: 4..<8), encoding: .isoLatin1) ?? ""
-            if at == 0 && type != "ftyp" { throw MediaError.invalidMedia }
+            if at == 0 {
+                guard type == "ftyp", size <= ProgressiveCache.blockSize else { throw MediaError.invalidMedia }
+                fileType = first.data.subdata(in: 0..<size)
+            }
             if ["moof", "mfra", "sidx"].contains(type) { throw MediaError.unsupported }
             if type == "moov" {
                 guard moovOffset == nil, size <= 32 * 1024 * 1024 else { throw MediaError.invalidMedia }
@@ -126,9 +135,10 @@ actor ProgressiveSource {
         report()
     }
 
-    func activate(readAhead: Bool, progress: @escaping @Sendable (String, Double) -> Void) async {
+    func activate(readAhead: Bool, onDemandMiss: (@Sendable () -> Void)? = nil, progress: @escaping @Sendable (String, Double) -> Void) async {
         prefetchBlocksRemaining = nil
         self.progress = progress
+        self.onDemandMiss = onDemandMiss
         report()
         await setReadAheadAllowed(readAhead)
     }
@@ -137,14 +147,19 @@ actor ProgressiveSource {
         let bytes = available.reduce(0) { $0 + min(ProgressiveCache.blockSize, length - $1 * ProgressiveCache.blockSize) }
         return Metrics(length: length, networkBytes: networkBytes, availableBytes: bytes)
     }
-    func read(at offset: Int, count: Int) async throws -> Data {
-        try await waitUntilResumed()
+    func read(at offset: Int, count: Int, respectPause: Bool = true) async throws -> Data {
+        if respectPause { try await waitUntilResumed() }
         guard !closed, let plan, offset >= 0, count >= 0, count <= ProgressiveCache.blockSize,
               offset <= length, count <= length - offset else { throw MediaError.invalidMedia }
         if count == 0 { return Data() }
-        var output = try await raw(at: offset, count: count)
-        try Task.checkCancellation()
         let end = offset + count
+        if end <= fileType.count { return fileType.subdata(in: offset..<end) }
+        let moov = plan.patches[0]
+        if offset >= moov.offset, end <= moov.offset + moov.data.count {
+            return moov.data.subdata(in: (offset - moov.offset)..<(end - moov.offset))
+        }
+        var output = try await raw(at: offset, count: count, respectPause: respectPause)
+        try Task.checkCancellation()
         if let key = plan.key {
             var low = 0, high = plan.samples.count
             while low < high {
@@ -158,7 +173,7 @@ actor ProgressiveSource {
                 let plain: Data
                 if let cached = sampleMemory[sample.offset] { plain = cached }
                 else {
-                    let cipher = try await raw(at: sample.offset, count: sample.size)
+                    let cipher = try await raw(at: sample.offset, count: sample.size, respectPause: respectPause)
                     plain = try HGCrypto.aesCTR(cipher, key: key, iv: sample.iv)
                     sampleMemory[sample.offset] = plain; sampleOrder.append(sample.offset)
                     var used = sampleMemory.values.reduce(0) { $0 + $1.count }
@@ -181,29 +196,51 @@ actor ProgressiveSource {
         guard !closed else { throw CancellationError() }
         return output
     }
-    private func raw(at offset: Int, count: Int) async throws -> Data {
+    private func raw(at offset: Int, count: Int, respectPause: Bool = true) async throws -> Data {
         guard offset >= 0, count >= 0, offset <= length, count <= length - offset else { throw MediaError.invalidMedia }
         var output = Data(); output.reserveCapacity(count)
         var position = offset
         while position < offset + count {
-            try await waitUntilResumed()
+            if respectPause { try await waitUntilResumed() }
             let index = position / ProgressiveCache.blockSize
-            let bytes = try await block(index)
+            let bytes = try await block(index, cacheOnly: !respectPause)
             let local = position % ProgressiveCache.blockSize, amount = min(bytes.count - local, offset + count - position)
             guard amount > 0 else { throw MediaError.invalidMedia }
             output.append(bytes.subdata(in: local..<(local + amount))); position += amount
         }
         return output
     }
-    private func block(_ index: Int) async throws -> Data {
+    private func block(_ index: Int, cacheOnly: Bool = false) async throws -> Data {
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
+        if index == 0, !firstBlock.isEmpty { return firstBlock }
         if let data = memory[index] { return data }
+        if cacheOnly {
+            let expected = min(ProgressiveCache.blockSize, length - index * ProgressiveCache.blockSize)
+            guard let key = cacheKey, let data = await cache.read(key: key, block: index, expected: expected) else {
+                throw MediaError.invalidMedia
+            }
+            try Task.checkCancellation()
+            guard !closed else { throw CancellationError() }
+            remember(data, block: index)
+            return data
+        }
         let loading = startBlock(index)
-        let data = try await loading.value
+        let reader = UUID()
+        let data = try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+                guard !Task.isCancelled, !closed else { continuation.resume(throwing: CancellationError()); return }
+                readers[reader] = continuation
+                Task { finishReader(reader, result: await loading.result) }
+            }
+        }, onCancel: { Task { await self.finishReader(reader, result: .failure(CancellationError())) } })
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
         return data
+    }
+
+    private func finishReader(_ reader: UUID, result: Result<Data, Error>) {
+        readers.removeValue(forKey: reader)?.resume(with: result)
     }
 
     private func startBlock(_ index: Int) -> Task<Data, Error> {
@@ -264,7 +301,40 @@ actor ProgressiveSource {
 
     private func noteStored(_ index: Int) {
         persisted.insert(index)
-        if persisted.count == blockCount, fullyStoredAt == nil { fullyStoredAt = ProcessInfo.processInfo.systemUptime }
+        if persisted.count == blockCount, fullyStoredAt == nil {
+            fullyStoredAt = ProcessInfo.processInfo.systemUptime
+            let completions = completionWaiters.values
+            completionWaiters.removeAll()
+            for completion in completions { completion.resume() }
+        }
+    }
+
+    func waitUntilComplete() async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if closed || Task.isCancelled { continuation.resume(throwing: CancellationError()) }
+                else if fullyStoredAt != nil { continuation.resume() }
+                else { completionWaiters[id] = continuation }
+            }
+        }, onCancel: { Task { await self.cancelCompletionWaiter(id) } })
+    }
+
+    private func cancelCompletionWaiter(_ id: UUID) {
+        completionWaiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+    }
+
+    func selectedRoute() async -> URL? { await ranges?.selectedURL() }
+
+    func writeCompleted(to url: URL) async throws {
+        guard persisted.count == blockCount, length > 0 else { throw MediaError.unavailable }
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else { throw MediaError.transport }
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        for offset in stride(from: 0, to: length, by: ProgressiveCache.blockSize) {
+            try Task.checkCancellation()
+            try file.write(contentsOf: await read(at: offset, count: min(ProgressiveCache.blockSize, length - offset), respectPause: false))
+        }
     }
 
     func downloadTiming() -> (completedAt: TimeInterval?, readyAt: [Int: TimeInterval]) {
@@ -274,6 +344,7 @@ actor ProgressiveSource {
     private func streamedBlock(_ index: Int) async throws -> Data {
         try await waitUntilResumed()
         if let bytes = memory[index] { return bytes }
+        onDemandMiss?()
         // Preserve outstanding readers when a seek changes the transfer's starting block.
         if transfer != nil, index != transferCursor,
            prioritizeNextMiss || index < transferCursor || index >= transferEnd {
@@ -287,7 +358,7 @@ actor ProgressiveSource {
     }
 
     private func startTransferIfNeeded(at requested: Int? = nil) {
-        guard let ranges, transfer == nil, !closed, readAheadAllowed, plan != nil else { return }
+        guard let ranges, transfer == nil, !closed, readAheadAllowed || requested != nil, plan != nil else { return }
         guard let start = requested ?? (0..<blockCount).first(where: { !available.contains($0) }) else { return }
         let id = UUID()
         transferID = id
@@ -305,6 +376,8 @@ actor ProgressiveSource {
         var failures = 0
         do {
             while transferID == id {
+                if !readAheadAllowed, let requested = streamWaiters.keys.min() { transferCursor = requested }
+                else if !readAheadAllowed, failures == 0, streamWaiters.isEmpty { break }
                 guard let start = (transferCursor..<blockCount).first(where: { !available.contains($0) })
                     ?? (0..<blockCount).first(where: { !available.contains($0) }) else { break }
                 transferCursor = start
@@ -317,17 +390,19 @@ actor ProgressiveSource {
                     continue
                 }
                 guard transferID == id else { return }
+                if !readAheadAllowed { transferEnd = start + 1 }
                 let span = (start * size)..<min(transferEnd * size, length)
                 do {
-                    try await ranges.stream(span) { offset, data in
+                    try await ranges.stream(span, useBackup: failures >= 2) { offset, data in
                         try await self.consume(data, index: offset / size, id: id)
                     }
                     failures = 0
+                    report()
                 } catch let error as MediaError where [.transport, .invalidMedia, .temporaryCDNFailure].contains(error) {
                     guard transferID == id else { return }
                     failures = transferCursor > start ? 1 : failures + 1
                     guard failures < 3 else { throw error }
-                    try await Task.sleep(nanoseconds: UInt64(failures) * 200_000_000)
+                    try await Task.sleep(nanoseconds: failures == 1 ? 250_000_000 : 600_000_000)
                 }
             }
             if transferID == id { cancelTransfer(error: MediaError.transport) }
@@ -375,6 +450,7 @@ actor ProgressiveSource {
         readAheadAllowed = allowed
         if !allowed {
             stopTransfer()
+            startTransferIfNeeded(at: streamWaiters.keys.min())
             await ranges?.cancelProbes()
         } else {
             startTransferIfNeeded(at: streamWaiters.keys.min())
@@ -428,8 +504,12 @@ actor ProgressiveSource {
         closed = true
         cancelTransfer()
         let values = waiters.values; waiters.removeAll(); for waiter in values { waiter.resume(throwing: CancellationError()) }
+        let completions = completionWaiters.values; completionWaiters.removeAll()
+        for completion in completions { completion.resume(throwing: CancellationError()) }
+        let waitingReaders = readers.values; readers.removeAll()
+        for reader in waitingReaders { reader.resume(throwing: CancellationError()) }
         for value in pending.values { value.task.cancel() }; pending.removeAll()
-        memory.removeAll(); sampleMemory.removeAll()
+        memory.removeAll(); sampleMemory.removeAll(); firstBlock = Data(); fileType = Data(); plan = nil
         await ranges?.cancelProbes()
         if let key = cacheKey { cacheKey = nil; await cache.release(key) }
     }

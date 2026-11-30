@@ -56,7 +56,7 @@ struct VideoTrack: Sendable {
 }
 
 extension VideoTrack {
-    func prefetchDeadline(now: Date = Date()) -> Date {
+    var playbackExpiry: Date? {
         let urlExpirations = ([url] + backupURLs).flatMap { url in
             (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []).compactMap { item -> Date? in
                 guard ["expires", "expire", "x-expires"].contains(item.name.lowercased()),
@@ -64,8 +64,33 @@ extension VideoTrack {
                 return Date(timeIntervalSince1970: value)
             }
         }
-        return ([now.addingTimeInterval(90)] + urlExpirations.map { $0.addingTimeInterval(-5) }
-                + [expiresAt?.addingTimeInterval(-5)].compactMap { $0 }).min() ?? now
+        return (urlExpirations + [expiresAt].compactMap { $0 }).min()?.addingTimeInterval(-60)
+    }
+
+    func prefetchDeadline(now: Date = Date()) -> Date {
+        min(now.addingTimeInterval(90), playbackExpiry ?? .distantFuture)
+    }
+
+    func preferringRoute(_ route: String?) -> VideoTrack {
+        guard let route, url.host?.lowercased() != route,
+              let index = backupURLs.firstIndex(where: { $0.host?.lowercased() == route }) else { return self }
+        return movingBackupToFront(index)
+    }
+
+    func switchingRoute(from current: URL) -> VideoTrack? {
+        let routes = [url] + backupURLs
+        guard let next = routes.first(where: { $0 != current }) else { return nil }
+        if next == url { return self }
+        guard let index = backupURLs.firstIndex(of: next) else { return nil }
+        return movingBackupToFront(index)
+    }
+
+    private func movingBackupToFront(_ index: Int) -> VideoTrack {
+        var remaining = backupURLs
+        let primary = remaining.remove(at: index)
+        remaining.insert(url, at: 0)
+        return VideoTrack(url: primary, spadeA: spadeA, encrypted: encrypted, definition: definition,
+                          backupURLs: remaining, expiresAt: expiresAt, expectedDuration: expectedDuration)
     }
 
     static func allowsMediaURL(_ url: URL) -> Bool {

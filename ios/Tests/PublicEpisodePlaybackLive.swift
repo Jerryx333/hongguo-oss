@@ -88,9 +88,9 @@ private final class MixedAppReplies: EmptyAppReplies, @unchecked Sendable {
                 stage = "progressive-source"
                 let source = try await ProgressiveSource.open(track: track, episodeID: sample.episodeID, cache: cache)
                 stage = "playback"
-                let stream = await ProgressivePlayback.make(source: source)
+                let stream = try await ProgressivePlayback.make(source: source)
                 defer { stream.close() }
-                let result = try await play(asset: stream.asset)
+                let result = try await play(asset: AVURLAsset(url: stream.url))
                 print("PASS \(sample.label) \(result) trace=\(await api.lastPlaybackTrace)")
             } catch PublicEpisodeSource.Failure.unavailable where sample.acceptsGuestLimit && stage == "track" {
                 let trace = await api.lastPlaybackTrace
@@ -123,12 +123,11 @@ private final class MixedAppReplies: EmptyAppReplies, @unchecked Sendable {
 
     @MainActor private static func play(asset: AVAsset) async throws -> String {
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 3
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
         item.add(output)
         let player = AVPlayer(playerItem: item)
         player.isMuted = true
-        player.playImmediately(atRate: 1)
+        player.play()
         defer {
             player.pause()
             player.replaceCurrentItem(with: nil)

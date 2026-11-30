@@ -84,22 +84,9 @@ private func check(_ condition: Bool, _ label: String) throws {
         let source = try await ProgressiveSource.open(track: track, episodeID: "test", cache: cache, fetch: { try await server.fetch($0) })
         let opened = await source.metrics()
         try check(opened.networkBytes < opened.length / 2, "Opening fetched half or more of the movie")
-        let playback = await ProgressivePlayback.make(source: source)
-        let asset = playback.asset
-        let playable = try await asset.load(.isPlayable)
-        try check(playable, "Virtual clear MP4 is not playable")
-        let tracks = try await asset.loadTracks(withMediaType: .video)
-        let reader = try AVAssetReader(asset: asset)
-        reader.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: 0.1, preferredTimescale: 600))
-        let output = AVAssetReaderTrackOutput(track: tracks[0], outputSettings: [kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA])
-        reader.add(output)
-        try check(reader.startReading(), "Reader could not start")
-        let frame = output.copyNextSampleBuffer()
-        try check(frame != nil && CMSampleBufferGetImageBuffer(frame!) != nil, "First real H.264 frame was not decoded")
-        let firstFrame = await source.metrics()
-        try check(firstFrame.networkBytes < firstFrame.length, "First frame waited for the entire movie")
-        print("PASS first decoded frame: \(firstFrame.networkBytes)/\(firstFrame.length) network bytes (\(Int(Double(firstFrame.networkBytes) / Double(firstFrame.length) * 100))%)")
-        reader.cancelReading()
+        let playback = try await ProgressivePlayback.make(source: source)
+        try await loopbackChecks()
+        try watchdogChecks()
 
         // Read out of order, across AES sample and HTTP block boundaries, plus repaired tail moov.
         for offset in [fixture.offsets[0] + 3, fixture.offsets[90] + 7, fixture.offsets[179], ProgressiveCache.blockSize - 17, fixture.encrypted.count - 200] {
@@ -243,21 +230,28 @@ private func check(_ condition: Bool, _ label: String) throws {
         let offset = fixture.offsets[90] + 7
         let bytes = try await source.read(at: offset, count: 300)
         try check(bytes == fixture.clear.subdata(in: offset..<(offset + 300)), "Continuous transfer must return correct clear bytes")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hongguo-clear-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let preparer = MediaPreparer(root: root)
+        await source.setPaused(true)
+        try await source.waitUntilComplete()
+        try await preparer.storeCompleted(source: source, track: track, episodeID: "continuous")
+        guard let file = try await preparer.cachedPlayback(track: track, episodeID: "continuous") else { throw MediaError.unavailable }
+        let clear = try Data(contentsOf: file)
+        try check(clear == fixture.clear, "Prepared clear cache differs from complete-file oracle")
         await source.close()
-        print("PASS continuous multi-block transfer, complete cache during pause and decrypted reads")
+        print("PASS continuous transfer and reusable clear MP4 cache while playback is paused")
     }
 
     @MainActor private static func playerChecks(fixture: ProgressiveFixture, track: VideoTrack, cache: ProgressiveCache) async throws {
         let server = FixtureServer(fixture.encrypted, delay: 100_000_000)
         let source = try await ProgressiveSource.open(track: track, episodeID: "player", cache: cache, fetch: { try await server.fetch($0) })
-        let playback = await ProgressivePlayback.make(source: source)
-        let item = AVPlayerItem(asset: playback.asset)
-        item.preferredForwardBufferDuration = 1
+        let playback = try await ProgressivePlayback.make(source: source)
+        let item = AVPlayerItem(url: playback.url)
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA])
         item.add(output)
         let player = AVPlayer(playerItem: item)
-        player.automaticallyWaitsToMinimizeStalling = false
-        player.playImmediately(atRate: 1)
+        player.play()
         var rendered = false
         for _ in 0..<200 {
             try await Task.sleep(nanoseconds: 50_000_000)
@@ -272,7 +266,7 @@ private func check(_ condition: Bool, _ label: String) throws {
         print("PASS actual AVPlayer first frame: \(firstFrame.networkBytes)/\(firstFrame.length) network bytes")
         let sought = await player.seek(to: CMTime(seconds: 6, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         try check(sought, "AVPlayer seek into an uncached range failed")
-        player.playImmediately(atRate: 1)
+        player.play()
         var afterSeek = false
         for _ in 0..<100 {
             try await Task.sleep(nanoseconds: 50_000_000)

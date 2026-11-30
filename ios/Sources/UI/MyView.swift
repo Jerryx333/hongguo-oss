@@ -1,3 +1,4 @@
+import UIKit
 import SwiftUI
 
 struct MyView: View {
@@ -60,6 +61,7 @@ struct SettingsView: View {
                 Text("画质在下次打开视频时生效。预加载会在当前集缓存完成后完整准备下一集，可能使用较多流量和存储空间，默认开启。离开应用时正在播放的剧集会转为小窗，可在系统设置的“画中画”中关闭自动开启。")
             }
             Section { Button { confirmCache = true } label: { HStack { Text(cacheBytes.map { "清理播放缓存（\(ByteCountFormatter.string(fromByteCount: $0, countStyle: .file))）" } ?? "清理播放缓存"); Spacer(); if clearing { ProgressView() } } }.disabled(clearing) } header: { Text("存储空间") } footer: { Text("播放缓存用于加速观看，不是永久离线保存。清理缓存不会删除收藏和历史。") }
+            Section("诊断") { NavigationLink("播放诊断") { PlaybackDiagnosticsView() } }
             Section("通用") { NavigationLink { UpdateView() } label: { HStack { Text("检查更新与全能签源"); Spacer(); Text(appVersionText).foregroundStyle(.secondary) } }; NavigationLink("关于红果独立版") { AboutView() } }
         }.scrollContentBackground(.hidden).appBackground(model.appearance).tint(model.appearance.accent).navigationTitle("设置").navigationBarTitleDisplayMode(.inline).secondaryPage().task { await refreshCacheSize() }
             .alert("清理播放缓存？", isPresented: $confirmCache) { Button("清理缓存", role: .destructive) { clearCache() }; Button("取消", role: .cancel) {} } message: { Text("不会删除收藏和历史。") }
@@ -104,4 +106,24 @@ private var appVersionText: String {
     let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知版本"
     let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
     return "\(version) (\(build))"
+}
+
+private struct PlaybackDiagnosticsView: View {
+    @State private var entries: [PlaybackStall] = []
+    @State private var copied = false
+
+    var body: some View {
+        List {
+            if entries.isEmpty { Text("暂无播放等待记录").foregroundStyle(.secondary) }
+            ForEach(entries) { entry in Text(entry.summary).font(.footnote).textSelection(.enabled) }
+        }
+        .navigationTitle("播放诊断")
+        .onAppear { entries = PlaybackDiagnostics.recent }
+        .toolbar {
+            Button(copied ? "已复制" : "复制") {
+                UIPasteboard.general.string = entries.map(\.summary).joined(separator: "\n")
+                copied = true
+            }.disabled(entries.isEmpty)
+        }
+    }
 }

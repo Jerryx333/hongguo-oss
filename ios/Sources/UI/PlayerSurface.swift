@@ -33,7 +33,12 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
         playerSubscription = session.$player.sink { [weak self] player in self?.view.playerLayer.player = player }
         observations = [view.playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
             guard layer.isReadyForDisplay else { return }
-            Task { @MainActor in guard let self, let session = self.session else { return }; session.firstFrame(ticket: session.playID) }
+            let readyPlayer = layer.player
+            Task { @MainActor in
+                guard let self, let session = self.session, let readyPlayer, session.player === readyPlayer,
+                      self.view.playerLayer.isReadyForDisplay else { return }
+                session.firstFrame(ticket: session.playID)
+            }
         }]
         guard pip == nil, pipSupported, let controller = AVPictureInPictureController(playerLayer: view.playerLayer) else { return }
         controller.delegate = self

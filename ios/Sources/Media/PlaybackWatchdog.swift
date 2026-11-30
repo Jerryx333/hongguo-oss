@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import Foundation
+
+struct PlaybackWatchdog {
+    enum Action: Equatable { case backup, refresh }
+    private(set) var waitingSince: TimeInterval?
+    private var position: Double = 0
+    private(set) var attempts = 0
+    private(set) var exhausted = false
+
+    mutating func sample(waiting: Bool, position: Double, now: TimeInterval) -> Action? {
+        guard waiting else { waitingSince = nil; return nil }
+        if waitingSince == nil || abs(self.position - position) > 0.1 {
+            waitingSince = now
+            self.position = position
+        }
+        guard let since = waitingSince, now - since >= 15 else { return nil }
+        return nextRecovery()
+    }
+
+    mutating func nextRecovery() -> Action? {
+        waitingSince = nil
+        guard attempts < 3 else { exhausted = true; return nil }
+        attempts += 1
+        return attempts == 1 ? .backup : .refresh
+    }
+}
+
+struct PlaybackStall: Codable, Identifiable {
+    var id = UUID()
+    let time: Date
+    let drama: String
+    let episode: String
+    let position: Double
+    let reason: String
+    let duration: TimeInterval
+    let action: String
+
+    var summary: String {
+        let seconds = String(format: "%.1f", duration)
+        let offset = String(format: "%.1f", position)
+        return "\(time.formatted()) · \(drama) / \(episode) · \(offset) 秒 · \(reason) · 等待 \(seconds) 秒 · \(action)"
+    }
+}
+
+@MainActor
+enum PlaybackDiagnostics {
+    private static let key = "playback.stalls.v1"
+    static var recent: [PlaybackStall] {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return [] }
+        return (try? JSONDecoder().decode([PlaybackStall].self, from: data)) ?? []
+    }
+
+    static func append(_ stall: PlaybackStall) {
+        UserDefaults.standard.set(try? JSONEncoder().encode(Array(([stall] + recent).prefix(50))), forKey: key)
+    }
+}

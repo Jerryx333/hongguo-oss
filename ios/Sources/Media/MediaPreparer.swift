@@ -3,7 +3,7 @@ import Foundation
 import AVFoundation
 import CryptoKit
 
-/// Complete-file preparation is retained for optional next-episode preloading and legacy caches.
+/// Complete-file preparation and cache publication for local-file playback.
 /// A final file is visible only after download, CENC processing and validation succeed.
 actor MediaPreparer {
     static let shared = MediaPreparer()
@@ -34,6 +34,28 @@ actor MediaPreparer {
         guard !episodeID.isEmpty, episodeID.count <= 64,
               track.url.scheme?.lowercased() == "https", track.url.user == nil, track.url.password == nil,
               MediaDownload.allowed(track.url) else { throw MediaError.unavailable }
+        return try await prepareFile(track: track, episodeID: episodeID, progress: progress) { staging in
+            try await MediaDownload.fetch(track.url, to: staging, limit: self.limit, progress: progress)
+            let work = Task.detached(priority: .userInitiated) {
+                if track.encrypted {
+                    try MP4Processor.decrypt(url: staging, spade: track.spadeA, progress: progress)
+                } else {
+                    try MP4Processor.validate(url: staging, requirePlain: true, expectedDuration: track.expectedDuration)
+                }
+            }
+            try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })
+        }
+    }
+
+    func storeCompleted(source: ProgressiveSource, track: VideoTrack, episodeID: String) async throws {
+        _ = try await prepareFile(track: track, episodeID: episodeID, progress: { _, _ in }) { staging in
+            try await source.writeCompleted(to: staging)
+            try MP4Processor.validate(url: staging, requirePlain: true, expectedDuration: track.expectedDuration)
+        }
+    }
+
+    private func prepareFile(track: VideoTrack, episodeID: String, progress: @Sendable @escaping (String, Double) -> Void,
+                             write: (URL) async throws -> Void) async throws -> URL {
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         if !initialized {
             initialized = true
@@ -62,17 +84,7 @@ actor MediaPreparer {
         defer { try? fm.removeItem(at: working) }
         progress("正在下载视频", 0)
         do {
-            try await MediaDownload.fetch(track.url, to: staging, limit: limit, progress: progress)
-            try Task.checkCancellation()
-            // Work is detached so file IO and cryptography never block the UI executor.
-            let work = Task.detached(priority: .userInitiated) {
-                if track.encrypted {
-                    try MP4Processor.decrypt(url: staging, spade: track.spadeA, progress: progress)
-                } else {
-                    try MP4Processor.validate(url: staging, requirePlain: true, expectedDuration: track.expectedDuration)
-                }
-            }
-            try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })
+            try await write(staging)
             try Task.checkCancellation()
             let asset = AVURLAsset(url: staging)
             guard try await asset.load(.isPlayable) else { throw MediaError.unavailable }
