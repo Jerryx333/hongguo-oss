@@ -434,10 +434,12 @@ import JavaScriptCore
         @Sendable func fallbackReply(_ id: String, _ duration: Double, _ side: Int) -> [String: Any] {
             var row: [String: Any] = ["codec_type":"h264","vwidth":side,"vheight":side * 16 / 9,"definition":"\(side)p","main_url":"https://v1.qznovelvod.com/keyed.mp4"]
             row["spade_a"] = spadeSample
+            row["backup_url"] = "https://v2.fqnovelvod.com/keyed.mp4"
             return ["video_info":["data":["video_id":id,"video_duration":duration,"video_list":["video_1":row]]]]
         }
         let verified = try await trackAPI.modelTrack(incompleteModel) { _ in fallbackReply("v0abc", 60.2, 1080) }
         precondition(verified.url.absoluteString == "https://v1.qznovelvod.com/keyed.mp4" && verified.encrypted)
+        precondition(verified.backupURLs.map(\.absoluteString) == ["https://v2.fqnovelvod.com/keyed.mp4"])
         for reply in [fallbackReply("v0other", 60, 1080), fallbackReply("v0abc", 30, 1080), fallbackReply("v0abc", 60, 720)] {
             // The fallback that fails id, duration or quality is not used; the undeclared inline row plays as plain,
             // and its media index is checked separately (MP4Processor.validate(requirePlain:), ProgressiveSource).

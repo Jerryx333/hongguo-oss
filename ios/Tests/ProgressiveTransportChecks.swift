@@ -75,6 +75,32 @@ private func mirrorTransportChecks() async throws {
     _ = try await first.read(0..<16)
     precondition(MirrorProbe.hosts == [primary.host!, backup.host!])
 
+    let continuous = session()
+    _ = try await continuous.read(0..<16)
+    MirrorProbe.status = 502
+    do {
+        try await continuous.stream(16..<4096) { _, _ in
+            fatalError("A failed response must not publish bytes")
+        }
+        throw NSError(domain: "StreamDidNotReportTransientFailure", code: 1)
+    } catch MediaError.temporaryCDNFailure {}
+    try await continuous.stream(16..<4096) { offset, bytes in
+        precondition(offset == 16 && bytes.count == 4080)
+    }
+    precondition(MirrorProbe.hosts == [primary.host!, primary.host!, backup.host!])
+
+    let mismatched = session()
+    _ = try await mismatched.read(0..<16)
+    MirrorProbe.status = 502
+    do {
+        try await mismatched.stream(16..<4096) { _, _ in fatalError("Unexpected primary body") }
+    } catch MediaError.temporaryCDNFailure {}
+    MirrorProbe.backupDigest = nil
+    do {
+        try await mismatched.stream(16..<4096) { _, _ in fatalError("Unverified backup body") }
+        throw NSError(domain: "UnverifiedStreamAccepted", code: 1)
+    } catch MediaError.invalidMedia {}
+
     for reason in ["digest", "size", "no-full-digest"] {
         let different = session()
         if reason == "no-full-digest" { MirrorProbe.primaryDigest = nil }

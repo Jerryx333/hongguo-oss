@@ -7,15 +7,13 @@ import QuartzCore
 private actor FixtureServer {
     let data: Data
     var requests: [Range<Int>] = []
-    var cancelled = 0
     var delay: UInt64
     let delayAfterFirst: Bool
     init(_ data: Data, delay: UInt64 = 0, delayAfterFirst: Bool = false) { self.data = data; self.delay = delay; self.delayAfterFirst = delayAfterFirst }
     func fetch(_ range: Range<Int>) async throws -> MediaRangeReply {
         requests.append(range)
         if delay > 0 && (!delayAfterFirst || requests.count > 1) {
-            do { try await Task.sleep(nanoseconds: delay) }
-            catch { cancelled += 1; throw error }
+            try await Task.sleep(nanoseconds: delay)
         }
         try Task.checkCancellation()
         guard range.lowerBound < data.count else { throw MediaError.invalidMedia }
@@ -23,6 +21,48 @@ private actor FixtureServer {
     }
     func requested() -> [Range<Int>] { requests }
     func setDelay(_ value: UInt64) { delay = value }
+}
+
+private final class FixtureRangeProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var bytes = Data()
+    private static var requests: [Range<Int>] = []
+
+    static func prepare(_ bytes: Data) {
+        lock.lock(); defer { lock.unlock() }
+        self.bytes = bytes
+        requests.removeAll()
+    }
+
+    static func requested() -> [Range<Int>] {
+        lock.lock(); defer { lock.unlock() }
+        return requests
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let bounds = request.value(forHTTPHeaderField: "Range")?.dropFirst(6).split(separator: "-").compactMap { Int($0) } ?? []
+        guard bounds.count == 2, let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: MediaError.invalidMedia)
+            return
+        }
+        Self.lock.lock()
+        let bytes = Self.bytes
+        let span = bounds[0]..<min(bounds[1] + 1, bytes.count)
+        Self.requests.append(span)
+        Self.lock.unlock()
+        let headers = ["Content-Range": "bytes \(span.lowerBound)-\(span.upperBound - 1)/\(bytes.count)"]
+        let response = HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        for start in stride(from: span.lowerBound, to: span.upperBound, by: 83_001) {
+            client?.urlProtocol(self, didLoad: bytes.subdata(in: start..<min(start + 83_001, span.upperBound)))
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private func check(_ condition: Bool, _ label: String) throws {
@@ -82,7 +122,7 @@ private func check(_ condition: Bool, _ label: String) throws {
         try check(resumed == fixture.clear.subdata(in: fixture.offsets[120]..<(fixture.offsets[120] + 64)), "Resume returned wrong data")
         playback.close(); await source.close()
 
-        try await readAheadChecks(fixture: fixture, track: track, cache: cache)
+        try await continuousDownloadChecks(fixture: fixture, track: track, cache: cache)
         try await playerChecks(fixture: fixture, track: track, cache: cache)
 
         // A new owner must reuse verified disk blocks, without relying on the previous actor's memory.
@@ -182,31 +222,29 @@ private func check(_ condition: Bool, _ label: String) throws {
         }
     }
 
-    private static func readAheadChecks(fixture: ProgressiveFixture, track: VideoTrack, cache: ProgressiveCache) async throws {
-        let server = FixtureServer(fixture.encrypted)
-        let source = try await ProgressiveSource.open(track: track, episodeID: "read-ahead", cache: cache,
-                                                       fetch: { try await server.fetch($0) })
-        let before = await server.requested().count
-        await server.setDelay(30_000_000_000)
-        _ = try await source.read(at: fixture.offsets[0], count: 1)
-        for _ in 0..<40 {
-            if await server.requested().count >= before + 3 { break }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        let started = await server.requested().dropFirst(before)
-        let offsets = started.map(\.lowerBound).sorted()
-        let block = ProgressiveCache.blockSize
-        try check(offsets == [block, 2 * block, 3 * block], "Read-ahead must concurrently request the next three blocks")
+    private static func continuousDownloadChecks(fixture: ProgressiveFixture, track: VideoTrack, cache: ProgressiveCache) async throws {
+        FixtureRangeProtocol.prepare(fixture.encrypted)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FixtureRangeProtocol.self]
+        let source = try await ProgressiveSource.open(track: track, episodeID: "continuous", cache: cache, configuration: config)
         await source.setPaused(true)
-        for _ in 0..<40 {
-            if await server.cancelled >= 3 { break }
-            try await Task.sleep(for: .milliseconds(25))
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(4)
+        while await source.downloadTiming().completedAt == nil, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
         }
-        let cancelled = await server.cancelled
-        let requestCount = await server.requested().count
-        try check(cancelled == 3 && requestCount == before + 3, "Pause must cancel outstanding read-ahead and stop refill")
+        let timing = await source.downloadTiming()
+        let requests = FixtureRangeProtocol.requested()
+        let size = ProgressiveCache.blockSize
+        try check(timing.completedAt != nil, "Paused playback must still finish storing the episode")
+        try check(requests.first == 0..<size && requests.dropFirst().contains { $0.count > 2 * size },
+                  "Index request must remain 256 KiB, followed by a continuous multi-block request")
+        await source.setPaused(false)
+        let offset = fixture.offsets[90] + 7
+        let bytes = try await source.read(at: offset, count: 300)
+        try check(bytes == fixture.clear.subdata(in: offset..<(offset + 300)), "Continuous transfer must return correct clear bytes")
         await source.close()
-        print("PASS three concurrent sequential blocks and in-flight cancellation on pause")
+        print("PASS continuous multi-block transfer, complete cache during pause and decrypted reads")
     }
 
     @MainActor private static func playerChecks(fixture: ProgressiveFixture, track: VideoTrack, cache: ProgressiveCache) async throws {

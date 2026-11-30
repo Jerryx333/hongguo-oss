@@ -20,10 +20,94 @@ actor MediaRangeSession {
     private var origin = 0
     private var digests: [String: Data] = [:]
     private var stopped = false
+    private var probeTasks: [Task<Void, Never>] = []
 
     init(url: URL, backups: [URL] = [], configuration: URLSessionConfiguration? = nil) {
         self.urls = [url] + backups.filter(MediaRangeHTTP.allowed).prefix(2)
         self.configuration = configuration
+    }
+
+    private enum ProbeEvent: Sendable {
+        case firstByte(Int)
+        case finished(Int, Result<MediaRangeReply, Error>)
+    }
+
+    func bootstrap(_ range: Range<Int>, timing: @escaping @Sendable (Int, TimeInterval?) -> Void) async throws -> MediaRangeReply {
+        if urls.count == 1 {
+            let reply = try await read(range)
+            timing(0, reply.firstByteAt - reply.startedAt)
+            return reply
+        }
+        let (events, sink) = AsyncStream<ProbeEvent>.makeStream()
+        let tasks = urls.enumerated().map { index, url in
+            Task { [configuration] in
+                do {
+                    let reply = try await MediaRangeHTTP.fetch(url, range: range, configuration: configuration) {
+                        timing(index, $0)
+                        sink.yield(.firstByte(index))
+                    }
+                    sink.yield(.finished(index, .success(reply)))
+                } catch {
+                    timing(index, nil)
+                    sink.yield(.finished(index, .failure(error)))
+                }
+            }
+        }
+        probeTasks = tasks
+        defer { sink.finish() }
+        var order: [Int] = []
+        var results: [Int: Result<MediaRangeReply, Error>] = [:]
+        for await event in events {
+            try Task.checkCancellation()
+            switch event {
+            case let .firstByte(index):
+                order.append(index)
+            case let .finished(index, result):
+                results[index] = result
+            }
+            if let index = order.first(where: {
+                if case .failure? = results[$0] { return false }
+                return true
+            }), case let .success(reply)? = results[index] {
+                preferred = index
+                origin = index
+                total = reply.total
+                digests = reply.representationDigests
+                return reply
+            }
+            if results.count == urls.count { break }
+        }
+        try Task.checkCancellation()
+        if case .failure(MediaError.unavailable)? = results[0] { throw MediaError.unavailable }
+        // The established retry policy also covers a transient failure of every probe.
+        return try await read(range)
+    }
+
+    func cancelProbes() {
+        for task in probeTasks { task.cancel() }
+        probeTasks.removeAll()
+    }
+
+    func stream(_ range: Range<Int>, consume: @escaping MediaRangeHTTP.ChunkConsumer) async throws {
+        guard !stopped, let total else { throw MediaError.unavailable }
+        let index = preferred
+        let identity = digests
+        let isOrigin = index == origin
+        do {
+            _ = try await MediaRangeHTTP.fetch(urls[index], range: range, configuration: configuration,
+                validate: { actualTotal, actualDigests in
+                    guard total == actualTotal else { return false }
+                    let common = identity.keys.filter { actualDigests[$0] != nil }
+                    return (isOrigin && (identity.isEmpty || actualDigests.isEmpty)) ||
+                        (!common.isEmpty && common.allSatisfy { identity[$0] == actualDigests[$0] })
+                }, consume: consume)
+        } catch let error as MediaError {
+            if error == .unavailable { stopped = true }
+            if [.temporaryCDNFailure, .transport, .invalidMedia].contains(error), !digests.isEmpty, urls.count > 1 {
+                preferred = (index + 1) % urls.count
+            }
+            throw error
+        }
     }
 
     func read(_ range: Range<Int>, attempts: Int = 5) async throws -> MediaRangeReply {
@@ -71,7 +155,14 @@ actor MediaRangeSession {
 
 /// Bounded HTTP 206 reads. Never downloads a whole response from a server ignoring Range.
 final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    typealias ChunkConsumer = @Sendable (Int, Data) async throws -> Void
+
     private let range: Range<Int>
+    private let firstByte: (@Sendable (TimeInterval) -> Void)?
+    private let validate: (@Sendable (Int, [String: Data]) -> Bool)?
+    private let consume: ChunkConsumer?
+    private var received = 0
+    private var emitted = 0
     private let lock = NSLock()
     private var continuation: CheckedContinuation<MediaRangeReply, Error>?
     private var session: URLSession?
@@ -85,7 +176,13 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private var expected = 0
     private var representationDigests: [String: Data] = [:]
 
-    private init(range: Range<Int>) { self.range = range }
+    private init(range: Range<Int>, firstByte: (@Sendable (TimeInterval) -> Void)?,
+                 validate: (@Sendable (Int, [String: Data]) -> Bool)?, consume: ChunkConsumer?) {
+        self.range = range
+        self.firstByte = firstByte
+        self.validate = validate
+        self.consume = consume
+    }
     static func allowed(_ url: URL) -> Bool {
         VideoTrack.allowsMediaURL(url)
     }
@@ -104,10 +201,13 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         return !["localhost", "local", "internal", "lan", "home", "arpa"].contains(String(top))
     }
 
-    static func fetch(_ url: URL, range: Range<Int>, configuration: URLSessionConfiguration? = nil) async throws -> MediaRangeReply {
+    static func fetch(_ url: URL, range: Range<Int>, configuration: URLSessionConfiguration? = nil,
+                      validate: (@Sendable (Int, [String: Data]) -> Bool)? = nil,
+                      consume: ChunkConsumer? = nil,
+                      firstByte: (@Sendable (TimeInterval) -> Void)? = nil) async throws -> MediaRangeReply {
         guard allowed(url), range.lowerBound >= 0, !range.isEmpty, range.count <= 32 * 1024 * 1024,
               range.upperBound <= MP4Processor.maximumBytes else { throw MediaError.invalidMedia }
-        let transfer = MediaRangeHTTP(range: range)
+        let transfer = MediaRangeHTTP(range: range, firstByte: firstByte, validate: validate, consume: consume)
         return try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { transfer.start(url, configuration: configuration, continuation: $0) }
@@ -117,7 +217,7 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         lock.lock()
         if cancelled { lock.unlock(); continuation.resume(throwing: CancellationError()); return }
         self.continuation = continuation
-        let configuration = supplied ?? .ephemeral
+        let configuration = (supplied?.copy() as? URLSessionConfiguration) ?? .ephemeral
         configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
         configuration.urlCredentialStorage = nil; configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -172,6 +272,9 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
             failure = MediaError.invalidMedia; completionHandler(.cancel); return
         }
         representationDigests = Self.fullDigests(http.value(forHTTPHeaderField: "Repr-Digest"))
+        guard validate?(total, representationDigests) ?? true else {
+            failure = MediaError.invalidMedia; completionHandler(.cancel); return
+        }
         completionHandler(.allow)
     }
     /// RFC 9530 Repr-Digest covers the full representation, including on a partial response.
@@ -199,9 +302,35 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard failure == nil else { return }
-        guard data.count <= expected - bytes.count else { failure = MediaError.invalidMedia; dataTask.cancel(); return }
-        if bytes.isEmpty { firstByteAt = ProcessInfo.processInfo.systemUptime }
-        bytes.append(data)
+        guard !data.isEmpty else { return }
+        guard data.count <= expected - received else { failure = MediaError.invalidMedia; dataTask.cancel(); return }
+        if received == 0 {
+            firstByteAt = ProcessInfo.processInfo.systemUptime
+            firstByte?(firstByteAt - startedAt)
+        }
+        received += data.count
+        guard let consume else { bytes.append(data); return }
+        var cursor = data.startIndex
+        while cursor < data.endIndex {
+            let blockLength = min(ProgressiveCache.blockSize, expected - emitted)
+            let count = min(blockLength - bytes.count, data.endIndex - cursor)
+            bytes.append(contentsOf: data[cursor..<(cursor + count)])
+            cursor += count
+            guard bytes.count == blockLength else { continue }
+            let block = bytes
+            let offset = range.lowerBound + emitted
+            bytes = Data()
+            // Apply backpressure to this private serial delegate queue until the block is stored.
+            let consumed = DispatchSemaphore(value: 0)
+            Task {
+                defer { consumed.signal() }
+                do { try await consume(offset, block) }
+                catch { self.failure = error }
+            }
+            consumed.wait()
+            if failure != nil { dataTask.cancel(); return }
+            emitted += blockLength
+        }
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock(); let completion = continuation; continuation = nil; let wasCancelled = cancelled; self.task = nil; lock.unlock()
@@ -215,7 +344,7 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
                 completion?.resume(throwing: MediaError.temporaryCDNFailure)
             } else { completion?.resume(throwing: MediaError.unavailable) }
         }
-        else if total > 0, bytes.count == expected {
+        else if total > 0, received == expected {
             completion?.resume(returning: MediaRangeReply(data: bytes, total: total, representationDigests: representationDigests,
                 startedAt: startedAt, firstByteAt: firstByteAt, completedAt: ProcessInfo.processInfo.systemUptime))
         }

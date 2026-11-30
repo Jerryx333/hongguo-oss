@@ -97,7 +97,7 @@ final class ProgressivePlayback: NSObject, AVAssetResourceLoaderDelegate, @unche
     }
     func pause() { command { await $0.setPaused(true) } }
     func resume() { command { await $0.setPaused(false) } }
-    func seek() { command { await $0.resetReadAhead() } }
+    func seek() { command { await $0.prioritizeSeek() } }
     func setReadAheadAllowed(_ allowed: Bool) { command { await $0.setReadAheadAllowed(allowed) } }
 
     private func command(_ operation: @escaping @Sendable (ProgressiveSource) async -> Void) {

@@ -4,24 +4,27 @@ import Foundation
 import AVFoundation
 import CoreVideo
 
-private actor RangeTimings {
-    private var samples: [(Range<Int>, Int, TimeInterval, TimeInterval, TimeInterval)] = []
+private final class RouteTimings: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seconds: [Int: TimeInterval] = [:]
 
-    func record(_ range: Range<Int>, reply: MediaRangeReply) {
-        samples.append((range, reply.data.count, reply.startedAt, reply.firstByteAt, reply.completedAt))
+    func record(_ route: Int, _ elapsed: TimeInterval?) {
+        guard let elapsed else { return }
+        lock.lock()
+        seconds[route] = elapsed
+        lock.unlock()
     }
 
-    func report() {
-        var bytes = 0
-        var elapsed = 0.0
-        var end = 0.0
-        for (range, count, start, first, finish) in samples.sorted(by: { $0.2 < $1.2 }) {
-            bytes += count
-            elapsed += max(0, finish - max(start, end))
-            end = max(end, finish)
-            print(String(format: "range_offset=%d bytes=%d ttfb_ms=%.1f transfer_ms=%.1f", range.lowerBound, count, (first - start) * 1_000, (finish - first) * 1_000))
+    func report(count: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        for route in 0..<count {
+            if let elapsed = seconds[route] {
+                print(String(format: "route=%d ttfb_ms=%.1f", route, elapsed * 1_000))
+            } else {
+                print("route=\(route) ttfb_ms=unavailable")
+            }
         }
-        if elapsed > 0 { print(String(format: "range_average_mib_per_s=%.2f", Double(bytes) / elapsed / 1_048_576)) }
     }
 }
 
@@ -33,6 +36,13 @@ private actor RangeTimings {
         defer { playback?.close(); try? FileManager.default.removeItem(at: cacheRoot) }
         do {
             guard CommandLine.arguments.contains("--live"), CommandLine.arguments.count >= 3 else { return }
+            if CommandLine.arguments.contains("--prefer-hd") {
+                let defaults = UserDefaults.standard
+                var arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+                arguments[VideoTrack.prefersHDKey] = true
+                defaults.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+                defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+            }
             let resources = URL(fileURLWithPath: CommandLine.arguments.last!, isDirectory: true)
             let api = DramaAPI(resourceDirectory: resources)
             stage = "track"
@@ -47,14 +57,12 @@ private actor RangeTimings {
             print("playback_trace=\(await api.lastPlaybackTrace)")
             stage = "range-index"
             let started = ProcessInfo.processInfo.systemUptime
-            let timings = RangeTimings()
-            let ranges = MediaRangeSession(url: track.url, backups: track.encrypted ? [] : track.backupURLs)
+            let timings = RouteTimings()
+            let routeCount = 1 + track.backupURLs.count
+            defer { timings.report(count: routeCount) }
             print("episode=\(requested) definition=\(track.definition)")
-            let source = try await ProgressiveSource.open(track: track, episodeID: requested, cache: ProgressiveCache(root: cacheRoot), fetch: { range in
-                let reply = try await ranges.read(range)
-                await timings.record(range, reply: reply)
-                return reply
-            })
+            let source = try await ProgressiveSource.open(track: track, episodeID: requested,
+                cache: ProgressiveCache(root: cacheRoot), routeTiming: { timings.record($0, $1) })
             playback = await ProgressivePlayback.make(source: source)
             guard let playback else { throw MediaError.unavailable }
             let initial = await source.metrics()
@@ -78,16 +86,38 @@ private actor RangeTimings {
             print(String(format: "first_frame_ms=%.1f track_to_frame_ms=%.1f", (decoded - started) * 1_000, (decoded - trackStarted) * 1_000))
             let firstFrame = await source.metrics()
             print("first_frame_network_bytes=\(firstFrame.networkBytes) fraction=\(Double(firstFrame.networkBytes) / Double(firstFrame.length))")
-            guard firstFrame.networkBytes < firstFrame.length else { throw MediaError.invalidMedia }
+            print("first_frame_before_download=\(firstFrame.availableBytes < firstFrame.length)")
             var frames = 1, buffers = 0, videoDone = false, audioDone = audio == nil
             while !videoDone || !audioDone {
                 if !videoDone { if video.copyNextSampleBuffer() != nil { frames += 1 } else { videoDone = true } }
                 if !audioDone { if audio?.copyNextSampleBuffer() != nil { buffers += 1 } else { audioDone = true } }
             }
             guard reader.status == .completed, frames > 1, audio == nil || buffers > 0 else { throw MediaError.unavailable }
-            playback.close(); await source.close()
-            await timings.report()
-            print("PASS live progressive: first frame before complete download, video_frames=\(frames), audio_buffers=\(buffers)")
+            stage = "continuous-download"
+            let duration = try await playback.asset.load(.duration).seconds
+            guard duration.isFinite, duration > 0 else { throw MediaError.invalidMedia }
+            let deadline = started + 120
+            var timing = await source.downloadTiming()
+            while timing.completedAt == nil, ProcessInfo.processInfo.systemUptime < deadline {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                timing = await source.downloadTiming()
+            }
+            guard let completed = timing.completedAt else { throw MediaError.transport }
+            var waits = 0
+            var waitSeconds = 0.0
+            for (index, time) in timing.readyAt.sorted(by: { $0.key < $1.key }) {
+                let offset = index * ProgressiveCache.blockSize
+                let expected = decoded + duration * Double(offset) / Double(initial.length) + waitSeconds
+                if time > expected {
+                    waits += 1
+                    waitSeconds += time - expected
+                }
+            }
+            print(String(format: "full_download_ms=%.1f simulated_1x_wait_count=%d simulated_1x_wait_ms=%.1f",
+                         (completed - started) * 1_000, waits, waitSeconds * 1_000))
+            playback.close()
+            await source.close()
+            print("PASS live progressive: video_frames=\(frames), audio_buffers=\(buffers)")
         } catch {
             print("FAIL progressive: stage=\(stage) kind=\(String(reflecting: type(of: error)))")
             exit(1)

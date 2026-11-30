@@ -450,15 +450,13 @@ actor DramaAPI {
             }
             if !spade.isEmpty && (try? SpadeKey.decode(spade)) == nil { continue }
             let candidates = [row.item["main_url"],row.item["backup_url"]].compactMap { $0 as? String } + (row.item["backup_url_list"] as? [String] ?? [])
-            let allowMirrors = seedText.isEmpty && spade.isEmpty &&
-                ["false", "0"].contains(ProtocolJSON.text(encryptInfo["encrypt"]).lowercased())
             var urls: [URL] = []
             for candidate in candidates where !candidate.isEmpty {
                 do {
                     let address = seedText.isEmpty ? cleanURL(candidate) : try decryptURL(candidate, seed: seed)
                     let url = try checkedURL(address, domains: ["qznovelvod.com","fqnovelvod.com","douyinvod.com"])
                     if urls.isEmpty || (url.fragment == nil && !urls.contains(url)) { urls.append(url) }
-                    if !allowMirrors || urls.count == 3 { break }
+                    if urls.count == 3 { break }
                 } catch { continue }
             }
             if let first = urls.first {
