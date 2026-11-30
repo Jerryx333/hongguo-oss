@@ -18,22 +18,42 @@ final class LiveProgressiveSmoke: XCTestCase {
             app.launch()
             let feed = app.scrollViews["immersive_feed"]
             let probe = app.staticTexts["feed.probe"]
-            XCTAssertTrue(feed.waitForExistence(timeout: 40))
+            guard probe.waitForExistence(timeout: 40) else {
+                failFeed(app, "等待 feed.probe 超时（停留 \(dwell) 秒组）")
+                return
+            }
             var previousID = "-"
             for index in 0..<10 {
                 let start = index == 0 ? launchedAt : ProcessInfo.processInfo.systemUptime
-                if index > 0 { feed.swipeUp(velocity: .fast) }
+                if index > 0 {
+                    if feed.exists {
+                        feed.swipeUp(velocity: .fast)
+                    } else {
+                        let window = app.windows.firstMatch
+                        guard window.exists else {
+                            failFeed(app, "第 \(index + 1) 页找不到可上划的窗口（停留 \(dwell) 秒组）")
+                            return
+                        }
+                        window.swipeUp(velocity: .fast)
+                    }
+                }
                 let departedID = previousID
                 let page = NSPredicate { _, _ in
+                    guard probe.exists else { return false }
                     let fields = probe.label.split(separator: " ")
                     return fields.count == 4 && fields[0] != "-" && fields[0] != departedID
                 }
-                XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: page, object: nil)], timeout: 15), .completed)
+                guard XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: page, object: nil)], timeout: 15) == .completed else {
+                    failFeed(app, "等待第 \(index + 1) 页切换超时（停留 \(dwell) 秒组）")
+                    return
+                }
                 Thread.sleep(forTimeInterval: dwell)
-                let fields = probe.label.split(separator: " ").map(String.init)
-                XCTAssertEqual(fields.count, 4)
+                let fields = probe.exists ? probe.label.split(separator: " ").map(String.init) : []
+                guard fields.count == 4, ["prerolled", "prefetched", "cold", "pending"].contains(fields[1]) else {
+                    failFeed(app, "第 \(index + 1) 页探针格式异常（停留 \(dwell) 秒组）")
+                    return
+                }
                 previousID = fields[0]
-                XCTAssertTrue(["prerolled", "prefetched", "cold", "pending"].contains(fields[1]))
                 func milliseconds(_ field: String) -> String {
                     guard let time = Double(field) else { return "-" }
                     return String(Int(max(0, time - start) * 1000))
@@ -43,6 +63,18 @@ final class LiveProgressiveSmoke: XCTestCase {
             }
             app.terminate()
         }
+    }
+
+    private func failFeed(_ app: XCUIApplication, _ message: String) {
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "推荐流失败截图"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        let tree = XCTAttachment(string: app.debugDescription)
+        tree.name = "推荐流失败元素树"
+        tree.lifetime = .keepAlways
+        add(tree)
+        XCTFail(message)
     }
 
     func testSwitches() throws {

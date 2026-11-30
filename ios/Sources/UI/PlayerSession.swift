@@ -253,7 +253,10 @@ final class PlayerSession: ObservableObject {
                     } onCancel: {
                         Task { @MainActor in handoff.cancel() }
                     }
-                    try Task.checkCancellation()
+                    if Task.isCancelled {
+                        await handoff.entry?.source?.close()
+                        throw CancellationError()
+                    }
                 }
                 let prepared = handoff?.entry ?? cached
                 if let prepared, let source = prepared.source {
@@ -264,7 +267,10 @@ final class PlayerSession: ObservableObject {
                         self.reportTakeover(hadIndex ? mode : .cold, track: prepared.track)
                         try await self.installProgressive(source: source, track: prepared.track, report: report, startAt: saved, ticket: ticket)
                         return
-                    } catch { try Task.checkCancellation() }
+                    } catch {
+                        await source.close()
+                        try Task.checkCancellation()
+                    }
                 }
                 if let prepared, prepared.track.playbackExpiry.map({ $0 > Date() }) ?? true {
                     do {

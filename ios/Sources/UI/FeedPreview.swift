@@ -182,7 +182,8 @@ final class FeedPreview: ObservableObject {
                     self.setForegroundReady(false)
                 }
                 var entry = self.retained.removeValue(forKey: drama.id)
-                if let prepared = entry, prepared.local == nil, prepared.address.expires <= Date() {
+                if let prepared = entry, prepared.local == nil,
+                   let expiry = prepared.address.track.playbackExpiry, expiry <= Date() {
                     prepared.close()
                     entry = nil
                 }
@@ -243,7 +244,11 @@ final class FeedPreview: ObservableObject {
         }
         if let task = addressTasks[drama.id] { return try await task.value }
         // Reserve one address slot for the current page when a new page takes priority.
-        if addressTasks.count >= 2, let id = addressTasks.keys.first, let task = addressTasks[id] {
+        let farthest = upcoming.reversed().first { addressTasks[$0.id] != nil }?.id
+        let outsideWindow = addressTasks.keys.first { id in
+            id != previousID && !upcoming.contains { $0.id == id }
+        }
+        if addressTasks.count >= 2, let id = outsideWindow ?? farthest ?? previousID, let task = addressTasks[id] {
             task.cancel()
             _ = await task.result
             try Task.checkCancellation()
@@ -260,6 +265,7 @@ final class FeedPreview: ObservableObject {
             try Task.checkCancellation()
             let track = try await DramaAPI.shared.track(episodeID: first.id, seriesID: detail.drama.id, preview: true)
             try Task.checkCancellation()
+            guard track.playbackExpiry.map({ $0 > Date() }) ?? true else { throw MediaError.unavailable }
             return Address(detail: detail, episodeID: first.id, track: track, expires: track.prefetchDeadline())
         }
         addressTasks[id] = request
@@ -312,6 +318,11 @@ final class FeedPreview: ObservableObject {
         guard let drama = upcoming.first(where: { retained[$0.id] == nil && !skipped.contains($0.id) }),
               let address = addresses[drama.id] else { return }
         let id = drama.id
+        if address.expires <= Date() {
+            addresses[id] = nil
+            if addressTasks[id] == nil, addressTasks.count < addressLimit { _ = startAddress(drama) }
+            return
+        }
         dataID = id
         dataTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }

@@ -444,8 +444,13 @@ actor ProgressiveSource {
                 } catch let error as MediaError where [.transport, .invalidMedia, .temporaryCDNFailure].contains(error) {
                     guard transferID == id else { return }
                     failures = transferCursor > start ? 1 : failures + 1
-                    guard failures < 3 else { throw error }
-                    try await Task.sleep(nanoseconds: failures == 1 ? 250_000_000 : 600_000_000)
+                    if prefetching {
+                        failures = min(failures, 3)
+                        try await Task.sleep(for: .seconds(1 << (failures - 1)))
+                    } else {
+                        guard failures < 3 else { throw error }
+                        try await Task.sleep(nanoseconds: failures == 1 ? 250_000_000 : 600_000_000)
+                    }
                 }
             }
             if transferID == id { cancelTransfer(error: MediaError.transport) }
