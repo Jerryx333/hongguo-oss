@@ -85,16 +85,23 @@ print(f'Generated Hongguo.xcodeproj: {len(sources)} Swift sources, {len(resource
 qa_project = root / 'Hongguo-QA.xcodeproj'
 qa_project.mkdir(exist_ok=True)
 qa = dict(objects)
-qa_target, qa_product, qa_file, qa_build, qa_sources, qa_frameworks, qa_resources, qa_configs, dependency, proxy = [
-    uid('qa:' + name) for name in ('target', 'product', 'file', 'build', 'sources', 'frameworks', 'resources', 'configs', 'dependency', 'proxy')]
+qa_target, qa_product, qa_sources, qa_frameworks, qa_resources, qa_configs, dependency, proxy = [
+    uid('qa:' + name) for name in ('target', 'product', 'sources', 'frameworks', 'resources', 'configs', 'dependency', 'proxy')]
 qa[qa_product] = '{isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = HongguoQATests.xctest; sourceTree = BUILT_PRODUCTS_DIR; }'
-qa[qa_file] = '{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/UIQATests.swift; sourceTree = "<group>"; }'
-qa[qa_build] = f'{{isa = PBXBuildFile; fileRef = {qa_file}; }}'
-qa[qa_sources] = f'{{isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ({qa_build},); runOnlyForDeploymentPostprocessing = 0; }}'
+qa_test_files = []
+qa_test_builds = []
+for path in ('Tests/UIQATests.swift', 'Tests/LiveProgressiveSmoke.swift'):
+    test_file = uid('qa:file') if path.endswith('/UIQATests.swift') else uid('qa:file:' + path)
+    test_build = uid('qa:build') if path.endswith('/UIQATests.swift') else uid('qa:build:' + path)
+    qa[test_file] = f'{{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = {path}; sourceTree = "<group>"; }}'
+    qa[test_build] = f'{{isa = PBXBuildFile; fileRef = {test_file}; }}'
+    qa_test_files.append(test_file)
+    qa_test_builds.append(test_build)
+qa[qa_sources] = f'{{isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ({",".join(qa_test_builds)},); runOnlyForDeploymentPostprocessing = 0; }}'
 for phase, kind in [(qa_frameworks, 'PBXFrameworksBuildPhase'), (qa_resources, 'PBXResourcesBuildPhase')]:
     qa[phase] = f'{{isa = {kind}; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; }}'
 qa[products] = qa[products].replace(f'({product},)', f'({product},{qa_product},)')
-qa[group] = qa[group].replace(f'{products},)', f'{qa_file},{products},)')
+qa[group] = qa[group].replace(f'{products},)', f'{",".join(qa_test_files)},{products},)')
 qa[proxy] = f'{{isa = PBXContainerItemProxy; containerPortal = {proj}; proxyType = 1; remoteGlobalIDString = {target}; remoteInfo = Hongguo; }}'
 qa[dependency] = f'{{isa = PBXTargetDependency; target = {target}; targetProxy = {proxy}; }}'
 qa_config_ids = []

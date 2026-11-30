@@ -29,6 +29,9 @@ final class PlayerSession: ObservableObject {
     @Published var scrubbing = false
     @Published var previewPosition: Double = 0
     private var requestTask: Task<Void, Never>?
+    private var warmDownloadAllowed = false
+    private var warmDownloadCommand: Task<Void, Never>?
+    private var nextPreparation: NextPreparation?
     private var warmTask: Task<Void, Never>?
     private var prerollTask: Task<Void, Never>?
     private var watchdogTask: Task<Void, Never>?
@@ -51,18 +54,35 @@ final class PlayerSession: ObservableObject {
     private var warmed: Warmed?
     private struct Warmed {
         let index: Int
-        let track: VideoTrack
-        let deadline: Date
-        let stream: ProgressivePlayback
+        let url: URL
         let player: AVPlayer
+        let track: VideoTrack
     }
     private struct PrefetchedTrack {
         let track: VideoTrack
         let deadline: Date
         var source: ProgressiveSource?
     }
+    @MainActor private final class NextPreparation {
+        let index: Int
+        var entry: PrefetchedTrack?
+        var task: Task<Void, Never>?
+
+        init(index: Int, entry: PrefetchedTrack?) {
+            self.index = index
+            self.entry = entry
+        }
+
+        func cancel() {
+            task?.cancel()
+            if let source = entry?.source { Task { await source.close() } }
+        }
+    }
     private var prefetched: [Int: PrefetchedTrack] = [:]
-    private var addressPrefetchStarted = false
+    private var visibleEpisodes: Set<Int> = []
+    private var episodeAddressTask: Task<Void, Never>?
+    private static var detailSeed: (seriesID: String, episodeID: String, entry: PrefetchedTrack)?
+    private static var detailSeedExpiry: Task<Void, Never>?
     private var pausedByUser = false
     private var currentURL: URL?
     private var foregroundReadAhead = true
@@ -70,21 +90,88 @@ final class PlayerSession: ObservableObject {
     private var periodic: Any?
     private var observations: [NSKeyValueObservation] = []
     private var notifications: [NSObjectProtocol] = []
-    private var prefetchStarted = false
+    private var lastForegroundMiss = -Double.infinity
     private var stopped = false
     private var lastSave = Date.distantPast
     private var resumeAfterGesture = false
     /// Set by the player screen: episode changes slide like a page instead of cutting. Cleared on stop to break the cycle.
     var onSlide: (@MainActor (Int) -> Void)?
+    private let mediaPreparer: MediaPreparer
+    private let blockCache: ProgressiveCache
     private let initialPosition: Double
     private let accountToken: UUID
     var episode: Episode { detail.episodes[index] }
 
     init(request: PlaybackRequest, app: AppModel) {
-        detail = request.detail; index = request.index; initialPosition = request.position
-        recordsLocalHistory = request.recordsLocalHistory; self.app = app
+        detail = request.detail
+        self.app = app
         accountToken = AccountService.shared.playbackToken
+        #if DEBUG && targetEnvironment(simulator)
+        if Self.switchProbeEnabled {
+            index = 0
+            initialPosition = 0
+            recordsLocalHistory = false
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("switch-smoke-" + UUID().uuidString)
+            probeCacheRoot = root
+            mediaPreparer = MediaPreparer(root: root.appendingPathComponent("files"))
+            blockCache = ProgressiveCache(root: root.appendingPathComponent("blocks"))
+            return
+        }
+        #endif
+        index = request.index
+        initialPosition = request.position
+        recordsLocalHistory = request.recordsLocalHistory
+        mediaPreparer = .shared
+        blockCache = .shared
     }
+
+    private enum Takeover: String { case local, partial, index, cold }
+
+    private func reportTakeover(_ mode: Takeover, track: VideoTrack) {
+        #if DEBUG && targetEnvironment(simulator)
+        guard Self.switchProbeEnabled else { return }
+        probeMode = mode.rawValue
+        probeDefinition = track.definition
+        probeCandidates = track.candidateShortSides.map { String($0) }.joined(separator: ",")
+        #endif
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    static let switchProbeEnabled = ProcessInfo.processInfo.arguments.contains("--live")
+        && ProcessInfo.processInfo.arguments.contains("--switches")
+    private var probeCacheRoot: URL?
+    private var probeStart = 0.0
+    private var probeSwitchRequest: (index: Int, time: Double)?
+    private var probeFirstFrameAt: Double?
+    @Published private var probePlayingAt: Double?
+    private var probeMode = ""
+    private var probeDefinition = ""
+    private var probeCandidates = ""
+    private var probeBytes = 0
+    @Published private var probeReadIndex = false
+
+    private func resetSwitchProbe() {
+        guard Self.switchProbeEnabled else { return }
+        probeStart = probeSwitchRequest.flatMap { $0.index == index ? $0.time : nil } ?? ProcessInfo.processInfo.systemUptime
+        probeSwitchRequest = nil
+        probeFirstFrameAt = nil
+        probePlayingAt = nil
+        probeMode = ""
+        probeDefinition = ""
+        probeCandidates = ""
+        probeBytes = 0
+        probeReadIndex = stage == "正在读取视频索引"
+    }
+
+    var switchProbeResult: String {
+        guard let frame = probeFirstFrameAt, let playing = probePlayingAt else { return "等待首帧和起播" }
+        return String(format: "mode=%@ first_frame_ms=%.1f playing_ms=%.1f read_index=%@ target=%d definition=%@ size=%dx%d bytes=%d candidates=%@ episode=%@",
+                      probeMode, (frame - probeStart) * 1000, (playing - probeStart) * 1000,
+                      probeReadIndex ? "true" : "false", app.prefersHD ? 1080 : 720, probeDefinition,
+                      Int(videoSize.width), Int(videoSize.height), probeBytes,
+                      probeCandidates.isEmpty ? "unknown" : probeCandidates, episode.id)
+    }
+    #endif
 
     func start() { stopped = false; load(index: index, startAt: initialPosition) }
 
@@ -100,62 +187,93 @@ final class PlayerSession: ObservableObject {
         if rendered { captureFrame() }
         finishStall(action: recovering ? "重新打开本集" : "切集或重新播放")
         saveProgress(flush: true)
-        requestTask?.cancel()
+        requestTask?.cancel(); requestTask = nil
         let nextEpisode = detail.episodes[target]
         let seriesID = detail.drama.id
-        let ready = recovering ? nil : warmed.flatMap { $0.index == target && $0.deadline > Date() && $0.player.currentItem?.status != .failed ? $0 : nil }
+        let ready = recovering ? nil : warmed.flatMap { warm -> Warmed? in
+            guard warm.index == target, let item = warm.player.currentItem, item.status != .failed else { return nil }
+            return warm
+        }
         if let ready {
             ready.player.cancelPendingPrerolls()
             warmed = nil
         }
-        let prefetched = self.prefetched.removeValue(forKey: target)
-        let cached = recovering ? nil : prefetched.flatMap { $0.deadline > Date() ? $0 : nil }
-        if cached == nil, let source = prefetched?.source { Task { await source.close() } }
+        let handoff = !recovering && nextPreparation?.index == target ? nextPreparation : nil
+        if handoff != nil { nextPreparation = nil }
+        let hadIndex = handoff?.entry?.source != nil
+        let candidate = prefetched.removeValue(forKey: target)
+        let cached = recovering ? nil : candidate.flatMap { $0.deadline > Date() ? $0 : nil }
         cancelWarm()
-        prunePrefetch(around: target)
+        cancelEpisodeAddresses()
+        prefetched = prefetched.filter { $0.value.deadline > Date() }
         releasePlayer()
         currentTrack = nil
         index = target; playID = UUID(); resumeAfterGesture = false
         let ticket = playID
         let saved = startAt ?? (recordsLocalHistory ? app.library.progress(for: seriesID).flatMap { $0.episodeID == nextEpisode.id ? $0.position : nil } : nil) ?? 0
         position = saved; duration = 0; previewPosition = saved
-        preparing = true; stage = "正在获取播放地址"; progress = 0; error = nil
-        rendered = false; endMessage = nil; holding = false; videoSize = .zero; scrubbing = false; prefetchStarted = false; addressPrefetchStarted = false; pausedByUser = false; finished = false
+        preparing = ready == nil
+        stage = ready != nil ? "已读取缓存" : hadIndex ? "边下边播" : handoff != nil || cached != nil ? "正在准备播放" : "正在获取播放地址"
+        progress = ready == nil ? 0 : 1; error = nil
+        rendered = false; endMessage = nil; holding = false; videoSize = .zero; scrubbing = false; pausedByUser = false; finished = false
+        lastForegroundMiss = -.infinity
+        #if DEBUG && targetEnvironment(simulator)
+        resetSwitchProbe()
+        #endif
+        if let ready, let item = ready.player.currentItem {
+            currentURL = ready.url
+            install(item: item, startAt: saved, ticket: ticket, prepared: ready.player, local: true)
+            handoff?.cancel()
+            reportTakeover(.local, track: ready.track)
+            recordLocalBytes(ready.url)
+            startWarmup()
+            return
+        }
         requestTask = Task { [weak self] in
-            guard let self else { await cached?.source?.close(); return }
+            guard let self else { handoff?.cancel(); return }
             let report: @Sendable (String, Double) -> Void = { [weak self] name, fraction in
                 Task { @MainActor in
                     guard let self, self.playID == ticket, !self.stopped else { return }
+                    #if DEBUG && targetEnvironment(simulator)
+                    if Self.switchProbeEnabled, name == "正在读取视频索引" { self.probeReadIndex = true }
+                    #endif
                     self.stage = name; self.progress = fraction.isFinite ? min(max(fraction, 0), 1) : 0
                 }
             }
             do {
-                if let ready, !recovering {
-                    await cached?.source?.close()
-                    try await self.installProgressive(source: ready.stream.source, track: ready.track, stream: ready.stream,
-                                                      warmedPlayer: ready.player, report: report, startAt: saved, ticket: ticket)
-                    return
-                }
                 if let recovery {
-                    await cached?.source?.close()
                     try await self.open(track: recovery, episodeID: nextEpisode.id, report: report,
-                                        startAt: saved, ticket: ticket, preferPrimary: true)
+                                        startAt: saved, ticket: ticket, useRememberedRoute: false)
                     return
                 }
-                if !recovering, let cached, let source = cached.source {
-                    try await self.installProgressive(source: source, track: cached.track, report: report, startAt: saved, ticket: ticket)
-                    return
+                if let handoff {
+                    // The address/index task outlives the warmup observer when its episode is selected.
+                    await withTaskCancellationHandler {
+                        await handoff.task?.value
+                    } onCancel: {
+                        Task { @MainActor in handoff.cancel() }
+                    }
+                    try Task.checkCancellation()
                 }
-                if !recovering, let cached {
+                let prepared = handoff?.entry ?? cached
+                if let prepared, let source = prepared.source {
+                    self.stage = "边下边播"
                     do {
-                        try await self.open(track: cached.track, episodeID: nextEpisode.id, report: report, startAt: saved, ticket: ticket)
+                        let mode = await source.hasDownloadedBeyondIndex() ? Takeover.partial : .index
+                        try Task.checkCancellation()
+                        self.reportTakeover(hadIndex ? mode : .cold, track: prepared.track)
+                        try await self.installProgressive(source: source, track: prepared.track, report: report, startAt: saved, ticket: ticket)
+                        return
+                    } catch { try Task.checkCancellation() }
+                }
+                if let prepared, prepared.track.playbackExpiry.map({ $0 > Date() }) ?? true {
+                    do {
+                        try await self.open(track: prepared.track, episodeID: nextEpisode.id, report: report, startAt: saved, ticket: ticket)
                         return
                     } catch { try Task.checkCancellation() }
                 }
                 let fetched = try await DramaAPI.shared.track(episodeID: nextEpisode.id, seriesID: seriesID)
-                let route = Self.routes[seriesID]
-                try await self.open(track: fetched.preferringRoute(route), episodeID: nextEpisode.id, report: report,
-                                    startAt: saved, ticket: ticket, preferPrimary: route != nil)
+                try await self.open(track: fetched, episodeID: nextEpisode.id, report: report, startAt: saved, ticket: ticket)
             } catch is CancellationError {}
             catch {
                 guard self.playID == ticket, !self.stopped else { return }
@@ -166,64 +284,84 @@ final class PlayerSession: ObservableObject {
                 self.preparing = false; self.error = friendlyError(error); self.stage = "准备失败"
             }
         }
+        startWarmup()
     }
 
     private func open(track: VideoTrack, episodeID: String, report: @escaping @Sendable (String, Double) -> Void,
-                      startAt: Double, ticket: UUID, preferPrimary: Bool = false) async throws {
+                      startAt: Double, ticket: UUID, useRememberedRoute: Bool = true) async throws {
         try Task.checkCancellation()
-        if let url = try await MediaPreparer.shared.cachedPlayback(track: track, episodeID: episodeID) {
-            await MediaPreparer.shared.pin(url)
+        if let url = try await mediaPreparer.cachedPlayback(track: track, episodeID: episodeID) {
+            await mediaPreparer.pin(url)
             guard playID == ticket, !stopped, !Task.isCancelled else {
-                await MediaPreparer.shared.unpin(url)
+                await mediaPreparer.unpin(url)
                 throw CancellationError()
             }
             currentURL = url; progress = 1
-            install(item: AVPlayerItem(url: url), startAt: startAt, ticket: ticket)
+            reportTakeover(.local, track: track)
+            recordLocalBytes(url)
+            install(item: AVPlayerItem(url: url), startAt: startAt, ticket: ticket, local: true)
         } else {
             guard track.playbackExpiry.map({ $0 > Date() }) ?? true else { throw MediaError.unavailable }
-            let source = try await ProgressiveSource.open(track: track, episodeID: episodeID, preferPrimary: preferPrimary, progress: report)
+            let route = useRememberedRoute ? Self.routes[detail.drama.id] : nil
+            let preferred = track.preferringRoute(route)
+            reportTakeover(.cold, track: track)
+            let source = try await ProgressiveSource.open(track: preferred, episodeID: episodeID, cache: blockCache,
+                preferPrimary: !useRememberedRoute || (route != nil && preferred.url.host?.lowercased() == route), progress: report)
             try await installProgressive(source: source, track: track, report: report, startAt: startAt, ticket: ticket)
         }
     }
 
-    private func installProgressive(source: ProgressiveSource, track: VideoTrack, stream prepared: ProgressivePlayback? = nil,
-                                    warmedPlayer: AVPlayer? = nil, report: @escaping @Sendable (String, Double) -> Void,
+    private func recordLocalBytes(_ url: URL) {
+        #if DEBUG && targetEnvironment(simulator)
+        guard Self.switchProbeEnabled else { return }
+        probeBytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        #endif
+    }
+
+    private func installProgressive(source: ProgressiveSource, track: VideoTrack,
+                                    report: @escaping @Sendable (String, Double) -> Void,
                                     startAt: Double, ticket: UUID) async throws {
-        let stream: ProgressivePlayback
-        if let prepared { stream = prepared }
-        else { stream = try await ProgressivePlayback.make(source: source) }
+        let stream = try await ProgressivePlayback.make(source: source)
         guard playID == ticket, !stopped, !Task.isCancelled else { stream.close(); throw CancellationError() }
         await source.activate(readAhead: foregroundReadAhead, onDemandMiss: { [weak self] in
             Task { @MainActor in
-                guard let self, self.playID == ticket, self.rendered else { return }
-                if self.warmed != nil || self.warmTask != nil { self.cancelWarm() }
+                guard let self, self.playID == ticket else { return }
+                self.lastForegroundMiss = ProcessInfo.processInfo.systemUptime
+                self.updateWarmDownload()
             }
         }, progress: report)
+        let host = await source.selectedRoute()?.host?.lowercased()
+        #if DEBUG && targetEnvironment(simulator)
+        let bytes = Self.switchProbeEnabled ? await source.metrics().length : 0
+        #endif
         guard playID == ticket, !stopped, !Task.isCancelled else { stream.close(); throw CancellationError() }
+        #if DEBUG && targetEnvironment(simulator)
+        probeBytes = bytes
+        #endif
+        if let host { Self.rememberRoute(host, for: detail.drama.id) }
         currentTrack = track
         currentStream = stream
-        let next = warmedPlayer ?? AVPlayer(playerItem: AVPlayerItem(url: stream.url))
-        next.isMuted = false
-        guard let item = next.currentItem else { stream.close(); throw MediaError.unavailable }
-        install(item: item, startAt: startAt, ticket: ticket, prepared: next, skipSeek: warmedPlayer != nil && startAt == 0)
+        install(item: AVPlayerItem(url: stream.url), startAt: startAt, ticket: ticket)
         let episodeID = episode.id
+        let preparer = mediaPreparer
         cacheTask = Task(priority: .utility) { [weak self] in
-            try? await stream.cacheCompleted(track: track, episodeID: episodeID)
+            try? await stream.cacheCompleted(track: track, episodeID: episodeID, preparer: preparer)
             if let host = await source.selectedRoute()?.host?.lowercased(), let self, self.playID == ticket, !Task.isCancelled {
                 Self.rememberRoute(host, for: self.detail.drama.id)
             }
         }
     }
 
-    private func install(item: AVPlayerItem, startAt: Double, ticket: UUID, prepared: AVPlayer? = nil, skipSeek: Bool = false) {
+    private func install(item: AVPlayerItem, startAt: Double, ticket: UUID, prepared: AVPlayer? = nil, local: Bool = false) {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         let next = prepared ?? AVPlayer(playerItem: item)
-        next.automaticallyWaitsToMinimizeStalling = true
+        next.isMuted = false
+        next.automaticallyWaitsToMinimizeStalling = !local
         let videoOutput = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
         item.add(videoOutput)
         output = videoOutput
-        player = next; preparing = false; buffering = true
+        player = next; preparing = false; buffering = !local
         observations.append(item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             Task { @MainActor in
                 guard let self, self.playID == ticket else { return }
@@ -237,23 +375,34 @@ final class PlayerSession: ObservableObject {
             Task { @MainActor in guard let self, self.playID == ticket, size.width > 0, size.height > 0 else { return }; self.videoSize = size }
         })
         observations.append(next.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, _ in
-            Task { @MainActor in guard let self, self.playID == ticket else { return }; self.isPlaying = player.timeControlStatus == .playing; self.buffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate; if !self.isPlaying { self.endHold() }; await self.samplePlayback() }
+            Task { @MainActor in
+                guard let self, self.playID == ticket else { return }
+                self.isPlaying = player.timeControlStatus == .playing
+                self.buffering = (!local || self.rendered) && player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                #if DEBUG && targetEnvironment(simulator)
+                if Self.switchProbeEnabled, self.isPlaying, self.probePlayingAt == nil {
+                    self.probePlayingAt = ProcessInfo.processInfo.systemUptime
+                }
+                #endif
+                if !self.isPlaying { self.endHold() }
+                await self.samplePlayback()
+            }
         })
         periodic = next.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] time in
             Task { @MainActor in
                 guard let self, self.playID == ticket else { return }
                 let now = time.seconds
                 if now.isFinite { self.position = max(0, now) }
+                self.updateWarmDownload()
                 let total = self.player?.currentItem?.duration.seconds ?? 0
                 if total.isFinite && total > 0 { self.duration = total }
                 if Date().timeIntervalSince(self.lastSave) > 5 { self.saveProgress() }
-                self.prefetchIfReady()
             }
         }
         notifications.append(NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in Task { @MainActor in guard let self, self.playID == ticket else { return }; self.ended() } })
         notifications.append(NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in Task { @MainActor in guard let self, self.playID == ticket else { return }; await self.playbackFailed() } })
         notifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in self?.pause(); self?.saveProgress(flush: true) } })
-        if skipSeek || startAt == 0 { setRate(app.speed) }
+        if startAt == 0 { setRate(app.speed) }
         else { seek(to: startAt, then: app.speed) }
         watchdogTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -267,7 +416,11 @@ final class PlayerSession: ObservableObject {
     private func setRate(_ rate: Float) {
         if seeking { pendingRate = rate; if rate != 0 { return } }
         if rate == 0 { player?.pause() }
-        else if let player { player.defaultRate = rate; player.play() }
+        else if let player {
+            player.defaultRate = rate
+            if currentURL != nil { player.playImmediately(atRate: rate) }
+            else { player.play() }
+        }
     }
 
     private func seek(to seconds: Double, then rate: Float? = nil) {
@@ -317,11 +470,11 @@ final class PlayerSession: ObservableObject {
             else if player.currentItem?.isPlaybackBufferEmpty == true, progress < 1 { reason = "缺数据" }
             else { reason = progress >= 1 ? "解码或系统缓冲" : "网络或系统缓冲" }
             stallStart = (Date(), uptime, offset, reason)
-            cancelWarm()
         } else if !waiting {
             finishStall(action: player.timeControlStatus == .playing ? "自动恢复" : "暂停等待")
             if player.timeControlStatus == .playing { retrying = false }
         }
+        updateWarmDownload()
         if let action = watchdog.sample(waiting: waiting, position: offset, now: uptime) {
             await recover(action)
         } else if watchdog.exhausted {
@@ -336,7 +489,7 @@ final class PlayerSession: ObservableObject {
         guard !recoveryPending else { return }
         recoveryPending = true
         let ticket = playID
-        cancelWarm()
+        updateWarmDownload()
         let current = player?.currentTime().seconds ?? position
         let offset = current.isFinite ? current : position
         var backup: VideoTrack?
@@ -369,16 +522,13 @@ final class PlayerSession: ObservableObject {
     func firstFrame(ticket: UUID) {
         guard ticket == playID, !rendered, let player, !stopped else { return }
         rendered = true; buffering = false
+        #if DEBUG && targetEnvironment(simulator)
+        if Self.switchProbeEnabled { probeFirstFrameAt = ProcessInfo.processInfo.systemUptime }
+        #endif
+        updateWarmDownload()
         Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
             if let self, self.playID == ticket { self.transitionFrame = nil }
-        }
-        prefetchIfReady()
-        if let source = currentStream?.source {
-            Task { [weak self] in
-                guard let host = await source.selectedRoute()?.host?.lowercased(), let self, self.playID == ticket else { return }
-                Self.rememberRoute(host, for: self.detail.drama.id)
-            }
         }
         if recordsLocalHistory {
             let value = player.currentTime().seconds
@@ -387,8 +537,8 @@ final class PlayerSession: ObservableObject {
         }
     }
 
-    func toggle() { if finished { load(index: index, startAt: 0) } else if isPlaying || (player?.rate ?? 0) > 0 { pause() } else { pausedByUser = false; endHold(); endMessage = nil; currentStream?.resume(); setRate(app.speed) } }
-    func pause() { pausedByUser = true; cancelWarm(); endHold(); setRate(0); currentStream?.pause(); isPlaying = false; saveProgress(flush: true) }
+    func toggle() { if finished { load(index: index, startAt: 0) } else if isPlaying || (player?.rate ?? 0) > 0 { pause() } else { pausedByUser = false; endHold(); endMessage = nil; currentStream?.resume(); setRate(app.speed); startWarmup() } }
+    func pause() { pausedByUser = true; updateWarmDownload(); endHold(); setRate(0); currentStream?.pause(); isPlaying = false; saveProgress(flush: true) }
     /// A drag across the full width moves through the whole episode, or through this much of a longer one.
     nonisolated static let dragSeekSpan: Double = 180
     /// Where a sideways drag of `fraction` of the width (negative to the left) lands from `start`, held a second short of the end.
@@ -404,7 +554,7 @@ final class PlayerSession: ObservableObject {
     }
     func endDragSeek(from start: Double, commit: Bool) {
         guard scrubbing else { return }
-        if commit, abs(previewPosition - start) > 0.2 { setSeeking(false) } else { scrubbing = false }
+        if commit, abs(previewPosition - start) > 0.2 { setSeeking(false) } else { scrubbing = false; updateWarmDownload() }
     }
     func setSpeed(_ speed: Float) { app.speed = speed; holding = false; if isPlaying { setRate(speed) } }
     func beginHold() { guard isPlaying, rendered, !scrubbing, !holding else { return }; holding = true; setRate(2); Haptics.holdSpeedBegan() }
@@ -412,13 +562,17 @@ final class PlayerSession: ObservableObject {
     func setSeeking(_ editing: Bool) {
         endHold()
         if editing { previewPosition = position; scrubbing = true }
-        else { cancelWarm(); scrubbing = false; finished = false; endMessage = nil; currentStream?.seek(); seek(to: previewPosition); position = previewPosition; saveProgress() }
+        else { scrubbing = false; finished = false; endMessage = nil; currentStream?.seek(); seek(to: previewPosition); position = previewPosition; saveProgress() }
+        updateWarmDownload()
     }
     func next() { guard index + 1 < detail.episodes.count else { endMessage = "已到最后一集"; return }; go(to: index + 1) }
     func previous() { guard index > 0 else { endMessage = "已经是第一集"; return }; go(to: index - 1) }
     /// Buttons, autoplay and the episode sheet all switch through here, so they slide like a user swipe when a screen is attached.
     func go(to target: Int) {
         guard detail.episodes.indices.contains(target), target != index, !stopped else { return }
+        #if DEBUG && targetEnvironment(simulator)
+        if Self.switchProbeEnabled { probeSwitchRequest = (target, ProcessInfo.processInfo.systemUptime) }
+        #endif
         if let onSlide { onSlide(target) } else { load(index: target, startAt: 0) }
     }
     /// A page drag or slide pauses the picture without changing the user's pause intent; coming back to the same episode resumes it.
@@ -443,10 +597,11 @@ final class PlayerSession: ObservableObject {
     func setForegroundReadAhead(_ allowed: Bool) {
         foregroundReadAhead = allowed
         currentStream?.setReadAheadAllowed(allowed)
-        if !allowed { cancelWarm() }
+        if allowed { startWarmup() }
+        else { cancelWarm(); cancelEpisodeAddresses() }
     }
-    func qualityChanged() { cancelWarm(); prefetched.removeAll() }
-    func preferencesChanged() { if !app.preloadNext { cancelWarm() } }
+    func qualityChanged() { cancelWarm(); cancelEpisodeAddresses(); prefetched.removeAll(); Self.clearDetailSeed(); startWarmup() }
+    func preferencesChanged() { if app.preloadNext { startWarmup() } else { cancelWarm() } }
 
     private func ended() {
         if rendered { AccountService.shared.observePlayback(drama: detail.drama, episode: episode, position: duration, duration: duration, token: accountToken, force: true) }
@@ -468,94 +623,195 @@ final class PlayerSession: ObservableObject {
         else { endMessage = "已播完最后一集，\(next.season)可在详情页观看" }
     }
 
-    private func prefetchIfReady() {
-        guard foregroundReadAhead, rendered, !pausedByUser, !finished,
-              player?.timeControlStatus == .playing else { return }
-        guard !retrying, !buffering else { return }
-        let targets = [index + 1, index + 2].filter(detail.episodes.indices.contains)
-        let lead = player?.currentItem?.loadedTimeRanges.compactMap { value -> Double? in
-            let range = value.timeRangeValue
-            guard range.start.seconds <= position + 0.1 else { return nil }
-            return CMTimeRangeGetEnd(range).seconds - position
-        }.max() ?? 0
-        let fetchAddresses = !addressPrefetchStarted
-        let fetchData = app.preloadNext && !prefetchStarted && (currentStream == nil || progress >= 1 || lead >= 5)
-        guard fetchAddresses || fetchData else { return }
-        addressPrefetchStarted = true
-        if fetchData { prefetchStarted = true }
-        let previous = warmTask
-        let task = Task { [weak self] in
-            await previous?.value
-            guard let self, !Task.isCancelled else { return }
-            for target in targets {
-                guard !Task.isCancelled else { return }
-                if self.prefetched[target]?.deadline ?? .distantPast <= Date() {
-                    if let source = self.prefetched.removeValue(forKey: target)?.source { await source.close() }
-                    guard !Task.isCancelled else { return }
-                    let episodeID = self.detail.episodes[target].id
-                    guard let track = try? await DramaAPI.shared.track(episodeID: episodeID, seriesID: self.detail.drama.id),
-                          !Task.isCancelled else { continue }
-                    let preferred = track.preferringRoute(Self.routes[self.detail.drama.id])
-                    self.prefetched[target] = PrefetchedTrack(track: preferred, deadline: track.prefetchDeadline())
+    static func prefetchFromDetail(_ detail: DramaDetail, after index: Int) async {
+        guard detail.episodes.indices.contains(index + 1) else { return }
+        let seriesID = detail.drama.id
+        let episodeID = detail.episodes[index + 1].id
+        if let seed = detailSeed, seed.seriesID == seriesID, seed.episodeID == episodeID,
+           seed.entry.deadline > Date() { return }
+        guard let track = try? await DramaAPI.shared.track(episodeID: episodeID, seriesID: seriesID),
+              !Task.isCancelled else { return }
+        let deadline = track.prefetchDeadline()
+        let source = try? await openIndex(track: track, episodeID: episodeID, seriesID: seriesID, cache: .shared)
+        guard !Task.isCancelled, deadline > Date() else { await source?.close(); return }
+        clearDetailSeed()
+        detailSeed = (seriesID, episodeID, PrefetchedTrack(track: track, deadline: deadline, source: source))
+        // A completed seed survives the detail screen's disappearance when playback opens.
+        detailSeedExpiry = Task {
+            do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            clearDetailSeed()
+        }
+    }
+
+    private static func clearDetailSeed() {
+        detailSeedExpiry?.cancel(); detailSeedExpiry = nil
+        if let source = detailSeed?.entry.source { Task { await source.close() } }
+        detailSeed = nil
+    }
+
+    private static func openIndex(track: VideoTrack, episodeID: String, seriesID: String, cache: ProgressiveCache) async throws -> ProgressiveSource {
+        let route = routes[seriesID]
+        let preferred = track.preferringRoute(route)
+        let source = try await ProgressiveSource.open(track: preferred, episodeID: episodeID, cache: cache, prefetch: true,
+            prefetchPrefix: false, preferPrimary: route != nil && preferred.url.host?.lowercased() == route)
+        if let host = await source.selectedRoute()?.host?.lowercased(), !Task.isCancelled { rememberRoute(host, for: seriesID) }
+        return source
+    }
+
+    private func startWarmup() {
+        let target = index + 1
+        guard app.preloadNext, foregroundReadAhead, !pausedByUser, !stopped,
+              nextPreparation == nil, warmed?.index != target,
+              detail.episodes.indices.contains(target) else {
+            updateWarmDownload()
+            return
+        }
+
+        let episodeID = detail.episodes[target].id
+        let seriesID = detail.drama.id
+        let cached = prefetched.removeValue(forKey: target).flatMap { $0.deadline > Date() ? $0 : nil }
+        let preparation = NextPreparation(index: target, entry: cached ?? takeDetailSeed(episodeID: episodeID))
+        nextPreparation = preparation
+        let cache = blockCache
+        let preparer = mediaPreparer
+        preparation.task = Task(priority: .utility) { [weak preparation] in
+            guard let preparation else { return }
+            do {
+                if preparation.entry == nil {
+                    let track = try await DramaAPI.shared.track(episodeID: episodeID, seriesID: seriesID)
+                    try Task.checkCancellation()
+                    preparation.entry = PrefetchedTrack(track: track, deadline: track.prefetchDeadline())
                 }
-            }
-            guard fetchData else { return }
-            for target in targets.prefix(2) where target > self.index {
-                guard !Task.isCancelled else { return }
-                guard let entry = self.prefetched[target], entry.deadline > Date(), entry.source == nil else { continue }
-                let episodeID = self.detail.episodes[target].id
-                guard let source = try? await ProgressiveSource.open(track: entry.track, episodeID: episodeID, prefetch: true, preferPrimary: Self.routes[self.detail.drama.id] != nil) else { continue }
-                guard !Task.isCancelled, entry.deadline > Date() else { await source.close(); continue }
-                if target == self.index + 1, let stream = try? await ProgressivePlayback.make(source: source) {
-                    guard !Task.isCancelled else { stream.close(); return }
-                    await source.activate(readAhead: false, progress: { _, _ in })
-                    guard !Task.isCancelled else { stream.close(); return }
-                    let player = AVPlayer(playerItem: AVPlayerItem(url: stream.url))
-                    player.isMuted = true
-                    self.warmed = Warmed(index: target, track: entry.track, deadline: entry.deadline, stream: stream, player: player)
-                    self.prerollTask = Task { [weak player] in
-                        for _ in 0..<100 {
-                            guard !Task.isCancelled, let player else { return }
-                            if player.status == .readyToPlay {
-                                player.preroll(atRate: 1) { _ in }
-                                return
-                            }
-                            if player.status == .failed { return }
-                            try? await Task.sleep(for: .milliseconds(50))
-                        }
-                    }
-                } else if target != self.index + 1 {
-                    self.prefetched[target]?.source = source
-                }
+                guard var entry = preparation.entry, entry.source == nil else { return }
+                if try await preparer.cachedPlayback(track: entry.track, episodeID: episodeID) != nil { return }
+                let source = try await Self.openIndex(track: entry.track, episodeID: episodeID, seriesID: seriesID, cache: cache)
+                guard !Task.isCancelled else { await source.close(); return }
+                entry.source = source
+                preparation.entry = entry
+            } catch {
+                // The selected address remains usable when index preparation fails.
             }
         }
-        warmTask = task
+        warmTask = Task(priority: .utility) { [weak self, weak preparation] in
+            guard let self, let preparation else { return }
+            await preparation.task?.value
+            guard !Task.isCancelled, self.nextPreparation === preparation else { return }
+            self.updateWarmDownload()
+            do { try await self.warmNext(preparation, episodeID: episodeID) }
+            catch {}
+        }
+    }
+
+    private func updateWarmDownload() {
+        guard let source = nextPreparation?.entry?.source else { return }
+        let now = player?.currentTime().seconds ?? .nan
+        let ahead = player?.currentItem?.loadedTimeRanges.map { $0.timeRangeValue }.first {
+            $0.start.seconds <= now && CMTimeRangeGetEnd($0).seconds >= now
+        }.map { CMTimeRangeGetEnd($0).seconds - now } ?? 0
+        let allowed = rendered && isPlaying && !buffering && !pausedByUser && !scrubbing && !seeking && !recoveryPending
+            && (currentURL != nil || ahead >= 3)
+            && ProcessInfo.processInfo.systemUptime - lastForegroundMiss >= 0.5
+        guard allowed != warmDownloadAllowed else { return }
+        warmDownloadAllowed = allowed
+        let previous = warmDownloadCommand
+        warmDownloadCommand = Task {
+            await previous?.value
+            await source.setPrefetchDownloadAllowed(allowed)
+        }
+    }
+
+    private func warmNext(_ preparation: NextPreparation, episodeID: String) async throws {
+        guard let entry = preparation.entry else { return }
+        var local: URL?
+        if let source = entry.source {
+            try await source.waitUntilComplete()
+            try Task.checkCancellation()
+            local = try await mediaPreparer.storeCompleted(source: source, track: entry.track, episodeID: episodeID)
+        } else {
+            local = try await mediaPreparer.cachedPlayback(track: entry.track, episodeID: episodeID)
+        }
+        try Task.checkCancellation()
+        guard let local else { return }
+        await mediaPreparer.pin(local)
+        guard !Task.isCancelled, nextPreparation === preparation else {
+            await mediaPreparer.unpin(local)
+            throw CancellationError()
+        }
+        let player = AVPlayer(playerItem: AVPlayerItem(url: local))
+        player.isMuted = true
+        player.automaticallyWaitsToMinimizeStalling = false
+        warmed = Warmed(index: preparation.index, url: local, player: player, track: entry.track)
+        nextPreparation = nil
+        preparation.cancel()
+        let speed = app.speed
+        prerollTask = Task { [weak player] in
+            for _ in 0..<100 {
+                guard !Task.isCancelled, let player else { return }
+                if player.status == .readyToPlay {
+                    player.preroll(atRate: speed) { _ in }
+                    return
+                }
+                if player.status == .failed || player.currentItem?.status == .failed { return }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+    }
+
+    private func address(for target: Int) async throws -> PrefetchedTrack {
+        try Task.checkCancellation()
+        if let existing = prefetched[target], existing.deadline > Date() { return existing }
+        let episodeID = detail.episodes[target].id
+        let track = try await DramaAPI.shared.track(episodeID: episodeID, seriesID: detail.drama.id)
+        try Task.checkCancellation()
+        if let existing = prefetched[target], existing.deadline > Date() { return existing }
+        let entry = PrefetchedTrack(track: track, deadline: track.prefetchDeadline())
+        prefetched[target] = entry
+        return entry
+    }
+
+    private func takeDetailSeed(episodeID: String) -> PrefetchedTrack? {
+        guard let seed = Self.detailSeed, seed.seriesID == detail.drama.id,
+              seed.episodeID == episodeID, seed.entry.deadline > Date() else { return nil }
+        Self.detailSeedExpiry?.cancel(); Self.detailSeedExpiry = nil
+        Self.detailSeed = nil
+        return seed.entry
+    }
+
+    func episodeVisibilityChanged(_ target: Int, visible: Bool) {
+        if visible { visibleEpisodes.insert(target) } else { visibleEpisodes.remove(target) }
+        guard visible, foregroundReadAhead, !stopped, episodeAddressTask == nil else { return }
+        episodeAddressTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            var attempted: Set<Int> = []
+            while !Task.isCancelled, let target = self.visibleEpisodes.subtracting(attempted).min() {
+                attempted.insert(target)
+                if target != self.index, !self.app.preloadNext || target != self.index + 1 {
+                    _ = try? await self.address(for: target)
+                }
+            }
+            if !Task.isCancelled { self.episodeAddressTask = nil }
+        }
+    }
+
+    func cancelEpisodeAddresses() {
+        visibleEpisodes.removeAll()
+        episodeAddressTask?.cancel()
+        episodeAddressTask = nil
     }
 
     private func cancelWarm() {
-        warmTask?.cancel()
+        warmTask?.cancel(); warmTask = nil
+        nextPreparation?.cancel(); nextPreparation = nil
+        warmDownloadAllowed = false
+        warmDownloadCommand = nil
         prerollTask?.cancel(); prerollTask = nil
-        discardPrefetchSources()
         if let ready = warmed {
             ready.player.cancelPendingPrerolls()
             ready.player.replaceCurrentItem(with: nil)
-            ready.stream.close()
+            Task { await mediaPreparer.unpin(ready.url) }
             warmed = nil
-        }
-        addressPrefetchStarted = false
-        prefetchStarted = false
-    }
-
-    private func prunePrefetch(around target: Int) {
-        for key in Array(prefetched.keys) where key <= target || key > target + 2 {
-            if let source = prefetched.removeValue(forKey: key)?.source { Task { await source.close() } }
-        }
-    }
-
-    private func discardPrefetchSources() {
-        for key in Array(prefetched.keys) {
-            if let source = prefetched[key]?.source { Task { await source.close() } }
-            prefetched[key]?.source = nil
         }
     }
 
@@ -583,8 +839,19 @@ final class PlayerSession: ObservableObject {
         observations.removeAll(); notifications.forEach { NotificationCenter.default.removeObserver($0) }; notifications.removeAll()
         player?.replaceCurrentItem(with: nil); player = nil; isPlaying = false; buffering = false
         currentStream?.close(); currentStream = nil
-        if let url = currentURL { Task { await MediaPreparer.shared.unpin(url) } }; currentURL = nil
+        if let url = currentURL { Task { await mediaPreparer.unpin(url) } }; currentURL = nil
     }
 
-    func stop() { guard !stopped else { return }; saveProgress(flush: true); finishStall(action: "关闭播放器"); stopped = true; onSlide = nil; resumeAfterGesture = false; requestTask?.cancel(); requestTask = nil; cancelWarm(); prefetched.removeAll(); playID = UUID(); releasePlayer(); try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+    func stop() {
+        guard !stopped else { return }
+        saveProgress(flush: true); finishStall(action: "关闭播放器")
+        stopped = true; onSlide = nil; resumeAfterGesture = false
+        requestTask?.cancel(); requestTask = nil
+        cancelWarm(); cancelEpisodeAddresses(); prefetched.removeAll()
+        playID = UUID(); releasePlayer()
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #if DEBUG && targetEnvironment(simulator)
+        if let root = probeCacheRoot { try? FileManager.default.removeItem(at: root) }
+        #endif
+    }
 }

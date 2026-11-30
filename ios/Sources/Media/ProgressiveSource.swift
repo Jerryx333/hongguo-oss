@@ -14,6 +14,7 @@ actor ProgressiveSource {
     private let ranges: MediaRangeSession?
     private var transfer: Task<Void, Never>?
     private var transferID: UUID?
+    private var promotedTransferID: UUID?
     private var transferCursor = 0
     private var transferEnd = 0
     private var prioritizeNextMiss = false
@@ -37,6 +38,9 @@ actor ProgressiveSource {
     private var available: Set<Int> = []
     private var readAheadAllowed = true
     private var prefetchBlocksRemaining: Int?
+    private var prefetching = false
+    private var indexBytes = 0
+    private let streamControl = MediaRangeHTTP.StreamControl()
     private var sampleMemory: [Int: Data] = [:]
     private var sampleOrder: [Int] = []
     private var paused = false
@@ -50,7 +54,7 @@ actor ProgressiveSource {
     }
     static func open(track: VideoTrack, episodeID: String, cache: ProgressiveCache = .shared,
                      fetch: Fetch? = nil, configuration: URLSessionConfiguration? = nil,
-                     prefetch: Bool = false, preferPrimary: Bool = false,
+                     prefetch: Bool = false, prefetchPrefix: Bool = true, preferPrimary: Bool = false,
                      bootstrapTiming: @escaping @Sendable (TimeInterval) -> Void = { _ in },
                      indexTiming: @escaping @Sendable (TimeInterval) -> Void = { _ in },
                      routeTiming: @escaping @Sendable (Int, TimeInterval?) -> Void = { _, _ in },
@@ -61,15 +65,16 @@ actor ProgressiveSource {
         let source = ProgressiveSource(cache: cache, ranges: fetch == nil ? ranges : nil, fetch: provider, progress: progress)
         return try await withTaskCancellationHandler(operation: {
             do {
-                try await source.initialize(track: track, episodeID: episodeID, prefetch: prefetch, preferPrimary: preferPrimary, bootstrapTiming: bootstrapTiming, indexTiming: indexTiming, routeTiming: routeTiming)
+                try await source.initialize(track: track, episodeID: episodeID, prefetch: prefetch, prefetchPrefix: prefetchPrefix, preferPrimary: preferPrimary, bootstrapTiming: bootstrapTiming, indexTiming: indexTiming, routeTiming: routeTiming)
                 try Task.checkCancellation()
                 return source
             } catch { await source.close(); throw error }
         }, onCancel: { Task { await source.close() } })
     }
-    private func initialize(track: VideoTrack, episodeID: String, prefetch: Bool, preferPrimary: Bool, bootstrapTiming: @escaping @Sendable (TimeInterval) -> Void,
+    private func initialize(track: VideoTrack, episodeID: String, prefetch: Bool, prefetchPrefix: Bool, preferPrimary: Bool, bootstrapTiming: @escaping @Sendable (TimeInterval) -> Void,
                             indexTiming: @escaping @Sendable (TimeInterval) -> Void,
                             routeTiming: @escaping @Sendable (Int, TimeInterval?) -> Void) async throws {
+        prefetching = prefetch
         readAheadAllowed = !prefetch
         prefetchBlocksRemaining = prefetch ? 7 : nil
         progress("正在读取视频索引", 0)
@@ -80,7 +85,6 @@ actor ProgressiveSource {
         else { first = try await fetch(initial) }
         bootstrapTiming(ProcessInfo.processInfo.systemUptime - bootstrapStarted)
         let indexStarted = ProcessInfo.processInfo.systemUptime
-        if prefetch { await ranges?.cancelProbes() }
         try Task.checkCancellation()
         guard first.total >= 16, first.total <= MP4Processor.maximumBytes,
               first.data.count == min(first.total, ProgressiveCache.blockSize) else { throw MediaError.invalidMedia }
@@ -129,13 +133,28 @@ actor ProgressiveSource {
             try MP4Processor.validateStreamProbe(plain, plan: descriptor)
         }
         indexTiming(ProcessInfo.processInfo.systemUptime - indexStarted)
-        if prefetch {
+        if prefetch, prefetchPrefix {
             for index in 1..<min(4, blockCount) { _ = try await block(index) }
         }
+        indexBytes = metrics().availableBytes
         report()
     }
 
+    func hasDownloadedBeyondIndex() -> Bool { metrics().availableBytes > indexBytes }
+
+    func setPrefetchDownloadAllowed(_ allowed: Bool) {
+        guard prefetching, !closed else { return }
+        streamControl.setPaused(!allowed)
+        guard allowed else { return }
+        prefetchBlocksRemaining = nil
+        readAheadAllowed = true
+        startTransferIfNeeded()
+    }
+
     func activate(readAhead: Bool, onDemandMiss: (@Sendable () -> Void)? = nil, progress: @escaping @Sendable (String, Double) -> Void) async {
+        if prefetching { promotedTransferID = transferID }
+        prefetching = false
+        streamControl.setPaused(false)
         prefetchBlocksRemaining = nil
         self.progress = progress
         self.onDemandMiss = onDemandMiss
@@ -347,7 +366,7 @@ actor ProgressiveSource {
         onDemandMiss?()
         // Preserve outstanding readers when a seek changes the transfer's starting block.
         if transfer != nil, index != transferCursor,
-           prioritizeNextMiss || index < transferCursor || index >= transferEnd {
+           prioritizeNextMiss || index < transferCursor || (index >= transferEnd && transferID != promotedTransferID) {
             stopTransfer()
         }
         prioritizeNextMiss = false
@@ -376,7 +395,9 @@ actor ProgressiveSource {
         var failures = 0
         do {
             while transferID == id {
-                if !readAheadAllowed, let requested = streamWaiters.keys.min() { transferCursor = requested }
+                if (!readAheadAllowed || promotedTransferID == id), let requested = streamWaiters.keys.min() {
+                    transferCursor = requested
+                }
                 else if !readAheadAllowed, failures == 0, streamWaiters.isEmpty { break }
                 guard let start = (transferCursor..<blockCount).first(where: { !available.contains($0) })
                     ?? (0..<blockCount).first(where: { !available.contains($0) }) else { break }
@@ -393,7 +414,7 @@ actor ProgressiveSource {
                 if !readAheadAllowed { transferEnd = start + 1 }
                 let span = (start * size)..<min(transferEnd * size, length)
                 do {
-                    try await ranges.stream(span, useBackup: failures >= 2) { offset, data in
+                    try await ranges.stream(span, useBackup: failures >= 2, control: streamControl) { offset, data in
                         try await self.consume(data, index: offset / size, id: id)
                     }
                     failures = 0
@@ -430,6 +451,7 @@ actor ProgressiveSource {
 
     private func stopTransfer() {
         transferID = nil
+        promotedTransferID = nil
         transfer?.cancel()
         transfer = nil
     }

@@ -26,7 +26,13 @@ private final class RangeProbeProtocol: URLProtocol {
 }
 
 private final class MirrorProbe: URLProtocol {
-    static var hosts: [String] = []
+    private static let lock = NSLock()
+    private static var recordedHosts: [String] = []
+    static var hosts: [String] {
+        get { lock.lock(); defer { lock.unlock() }; return recordedHosts }
+        set { lock.lock(); recordedHosts = newValue; lock.unlock() }
+    }
+    static var waitForPrimaryByte = false
     static var status = 206
     static var backoff = false
     static var primaryDigest: String?
@@ -36,7 +42,7 @@ private final class MirrorProbe: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let url = request.url!, host = url.host!
-        Self.hosts.append(host)
+        Self.lock.lock(); Self.recordedHosts.append(host); Self.lock.unlock()
         let primary = host == "main.qznovelvod.com"
         let span = String(request.value(forHTTPHeaderField: "Range")!.dropFirst(6))
         let bounds = span.split(separator: "-").compactMap { Int($0) }
@@ -46,6 +52,7 @@ private final class MirrorProbe: URLProtocol {
         let status = primary ? Self.status : 206
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if primary && Self.waitForPrimaryByte { return }
         if status == 206 { client?.urlProtocol(self, didLoad: Data(repeating: 7, count: bounds[1] - bounds[0] + 1)) }
         client?.urlProtocolDidFinishLoading(self)
     }
@@ -59,7 +66,7 @@ private func mirrorTransportChecks() async throws {
     config.protocolClasses = [MirrorProbe.self]
     let hash = "sha-256=:" + Data(repeating: 9, count: 32).base64EncodedString() + ":"
     func session() -> MediaRangeSession {
-        MirrorProbe.hosts = []; MirrorProbe.status = 206; MirrorProbe.backoff = false
+        MirrorProbe.hosts = []; MirrorProbe.status = 206; MirrorProbe.backoff = false; MirrorProbe.waitForPrimaryByte = false
         MirrorProbe.primaryDigest = hash; MirrorProbe.backupDigest = hash; MirrorProbe.backupSize = 4096
         return MediaRangeSession(url: primary, backups: [URL(string: "https://untrusted.test/m.mp4")!, backup], configuration: config)
     }
@@ -124,6 +131,33 @@ private func mirrorTransportChecks() async throws {
         catch MediaError.unavailable {}
         precondition(MirrorProbe.hosts == [primary.host!])
     }
+    let remembered = session()
+    _ = try await remembered.bootstrap(0..<16, bounded: true, preferPrimary: true) { _, _ in }
+    precondition(MirrorProbe.hosts == [primary.host!])
+
+    let slow = session()
+    MirrorProbe.waitForPrimaryByte = true
+    _ = try await slow.bootstrap(0..<16, bounded: true, preferPrimary: true) { _, _ in }
+    let selected = await slow.selectedURL()
+    await slow.cancelProbes()
+    precondition(MirrorProbe.hosts.first == primary.host && selected == backup)
+
+    let promoted = session()
+    _ = try await promoted.read(0..<16)
+    let control = MediaRangeHTTP.StreamControl()
+    control.setPaused(true)
+    let download = Task {
+        try await promoted.stream(16..<48, control: control) { offset, data in
+            precondition(offset == 16 && data == Data(repeating: 7, count: 32))
+        }
+    }
+    defer { download.cancel() }
+    try await Task.sleep(for: .milliseconds(120))
+    precondition(MirrorProbe.hosts == [primary.host!], "A suspended transfer must yield bandwidth")
+    control.setPaused(false)
+    try await download.value
+    precondition(MirrorProbe.hosts == [primary.host!, primary.host!], "Promotion must send exactly one range on the selected line")
+
     print("PASS authorized clear-media mirrors: startup and mid-stream failover, full digest and byte length, no cross-host reads on refusal or missing identity")
 }
 

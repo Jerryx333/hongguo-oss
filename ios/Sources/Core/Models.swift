@@ -53,6 +53,8 @@ struct VideoTrack: Sendable {
     var expiresAt: Date? = nil
     /// Only website tracks need to distinguish a full episode from a preview.
     var expectedDuration: WebEpisodeDuration? = nil
+    /// Compatible sizes advertised by the selected response, before address/key validation.
+    var candidateShortSides: [Int] = []
 }
 
 extension VideoTrack {
@@ -90,7 +92,8 @@ extension VideoTrack {
         let primary = remaining.remove(at: index)
         remaining.insert(url, at: 0)
         return VideoTrack(url: primary, spadeA: spadeA, encrypted: encrypted, definition: definition,
-                          backupURLs: remaining, expiresAt: expiresAt, expectedDuration: expectedDuration)
+                          backupURLs: remaining, expiresAt: expiresAt, expectedDuration: expectedDuration,
+                          candidateShortSides: candidateShortSides)
     }
 
     static func allowsMediaURL(_ url: URL) -> Bool {

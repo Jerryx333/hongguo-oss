@@ -108,6 +108,17 @@ struct PlayerScreen: View {
                     .onChange(of: full.size) { _, size in pageHeight = max(size.height, 1); landscape = size.width > size.height }
             }.background(.black).ignoresSafeArea().allowsHitTesting(false)
         }
+        #if DEBUG && targetEnvironment(simulator)
+        .overlay(alignment: .topLeading) {
+            if PlayerSession.switchProbeEnabled {
+                VStack(alignment: .leading) {
+                    Text(verbatim: "\(session.index + 1) \(session.position)").accessibilityIdentifier("switch.position")
+                    Text(verbatim: session.switchProbeResult).accessibilityIdentifier("switch.result")
+                }.font(.caption2.monospaced()).padding(4).foregroundStyle(.white).background(.black)
+                    .allowsHitTesting(false)
+            }
+        }
+        #endif
         .preferredColorScheme(.dark).statusBarHidden(landscape).persistentSystemOverlays(landscape && chromeHidden ? .hidden : .automatic)
             .sheet(isPresented: $episodesVisible) { episodeSheet }
             .sheet(isPresented: $speedsVisible) { speedSheet }
@@ -379,8 +390,44 @@ struct PlayerScreen: View {
 
     private var episodeSheet: some View {
         NavigationStack {
-            ScrollView { LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 10)], spacing: 12) { ForEach(Array(session.detail.episodes.enumerated()), id: \.element.id) { index, episode in Button { episodesVisible = false; if index != session.index { session.go(to: index) } else if session.error != nil { session.retry() } } label: { Text("\(episode.index)").font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 48).background(index == session.index ? Color(hex: 0xC94426) : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 11)) }.buttonStyle(.plain) } }.padding(20) }.background(Color(hex: 0x171719)).navigationTitle("全部 \(session.detail.episodes.count) 集").navigationBarTitleDisplayMode(.inline).toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { episodesVisible = false } } }
-        }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 10)], spacing: 12) {
+                    ForEach(Array(session.detail.episodes.enumerated()), id: \.element.id) { index, episode in
+                        prefetchWhenVisible(index) {
+                            Button {
+                                episodesVisible = false
+                                if index != session.index { session.go(to: index) }
+                                else if session.error != nil { session.retry() }
+                            } label: {
+                                Text("\(episode.index)").font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity).frame(height: 48)
+                                    .background(index == session.index ? Color(hex: 0xC94426) : Color.white.opacity(0.08),
+                                                in: RoundedRectangle(cornerRadius: 11))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }.padding(20)
+            }
+            .background(Color(hex: 0x171719))
+            .navigationTitle("全部 \(session.detail.episodes.count) 集")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { episodesVisible = false } } }
+        }
+        .presentationDetents([.medium, .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
+        .onDisappear { session.cancelEpisodeAddresses() }
+    }
+
+    @ViewBuilder private func prefetchWhenVisible<Content: View>(_ index: Int, @ViewBuilder content: () -> Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content().onScrollVisibilityChange(threshold: 0.25) { visible in
+                session.episodeVisibilityChanged(index, visible: visible)
+            }
+        } else {
+            content()
+                .onAppear { session.episodeVisibilityChanged(index, visible: true) }
+                .onDisappear { session.episodeVisibilityChanged(index, visible: false) }
+        }
     }
 
     /// The same page the library and home open, themed like them rather than like the dark player.

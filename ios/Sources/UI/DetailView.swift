@@ -60,6 +60,10 @@ struct DetailView: View {
                 }
             }
             .task(id: drama.id) { await load() }
+            .task(id: detail.map { "\($0.drama.id):\(selected):\(model.preloadNext)" }) {
+                guard model.preloadNext, let detail else { return }
+                await PlayerSession.prefetchFromDetail(detail, after: selected)
+            }
             // Secondary content: a failure leaves the section out without affecting the drama itself.
             .task(id: drama.id) {
                 related = (try? await DramaAPI.shared.related(id: drama.id)) ?? []

@@ -47,8 +47,9 @@ actor MediaPreparer {
         }
     }
 
-    func storeCompleted(source: ProgressiveSource, track: VideoTrack, episodeID: String) async throws {
-        _ = try await prepareFile(track: track, episodeID: episodeID, progress: { _, _ in }) { staging in
+    @discardableResult
+    func storeCompleted(source: ProgressiveSource, track: VideoTrack, episodeID: String) async throws -> URL {
+        try await prepareFile(track: track, episodeID: episodeID, progress: { _, _ in }) { staging in
             try await source.writeCompleted(to: staging)
             try MP4Processor.validate(url: staging, requirePlain: true, expectedDuration: track.expectedDuration)
         }

@@ -461,7 +461,8 @@ actor DramaAPI {
             }
             if let first = urls.first {
                 return VideoTrack(url: first, spadeA: spade, encrypted: !spade.isEmpty,
-                                  definition: row.quality, backupURLs: Array(urls.dropFirst()))
+                                  definition: row.quality, backupURLs: Array(urls.dropFirst()),
+                                  candidateShortSides: Set(rows.map(\.pixels).filter { $0 > 0 }).sorted())
             }
         }
         if let incompleteMinimum { throw IncompleteEncryption(minimumPixels: incompleteMinimum) }

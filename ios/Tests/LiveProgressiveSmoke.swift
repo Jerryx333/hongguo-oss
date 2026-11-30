@@ -1,5 +1,60 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Explicit public-media smoke test. Never prints playback URLs, identities, cookies or keys.
+#if os(iOS)
+import XCTest
+
+@MainActor
+final class LiveProgressiveSmoke: XCTestCase {
+    func testSwitches() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        guard ProcessInfo.processInfo.environment["HONGGUO_LIVE_SWITCHES"] == "1" else {
+            throw XCTSkip("通过 scripts/test-progressive-live.sh --live --switches 显式启动")
+        }
+        var lateSwitchReusedPreparation = false
+        for seconds in [2.0, 5.0, 10.0, 12.0] {
+            app.launchArguments = ["--live", "--switches", "-theme", "warm", "-hasChosenTheme", "YES",
+                                   "-updates.checkOnLaunch", "NO", "-preloadNext", "YES", "-speed", "1",
+                                   "-playback.prefersHD", "NO"]
+            app.launch()
+            let play = app.buttons["立即播放"].firstMatch
+            XCTAssertTrue(play.waitForExistence(timeout: 40))
+            play.tap()
+            let position = app.staticTexts["switch.position"]
+            let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                let fields = position.label.split(separator: " ")
+                guard fields.count == 2, fields[0] == "1", let elapsed = Double(fields[1]) else { return false }
+                return elapsed >= seconds
+            }, object: nil)
+            XCTAssertTrue(position.waitForExistence(timeout: 40))
+            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 45), .completed)
+            let before = position.label
+            let drama = app.buttons["player.dramaTitle"].label
+            app.buttons["下一集"].tap()
+            let second = NSPredicate(format: "label BEGINSWITH %@", "2 ")
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: second, object: position)], timeout: 15), .completed)
+            let result = app.staticTexts["switch.result"]
+            let reported = NSPredicate(format: "label BEGINSWITH %@", "mode=")
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: reported, object: result)], timeout: 40), .completed)
+            let measurements = result.label
+            XCTAssertTrue(["local", "partial", "index", "cold"].contains { measurements.hasPrefix("mode=\($0) ") })
+            XCTAssertTrue(measurements.contains("target=720"))
+            if !measurements.hasPrefix("mode=cold ") {
+                XCTAssertTrue(measurements.contains("read_index=false"))
+                if seconds >= 10 { lateSwitchReusedPreparation = true }
+            }
+            print("switch_after_s=\(seconds) before=\(before) \(measurements) drama=\(drama)")
+            let screenshot = XCTAttachment(screenshot: app.screenshot())
+            screenshot.name = "switch-\(Int(seconds))-episode-2"
+            screenshot.lifetime = .keepAlways
+            add(screenshot)
+            app.buttons["关闭播放器"].tap()
+            app.terminate()
+        }
+        XCTAssertTrue(lateSwitchReusedPreparation, "10 秒和 12 秒两组均未接管已准备的片源")
+    }
+}
+#else
 import Foundation
 import AVFoundation
 import CoreVideo
@@ -13,12 +68,6 @@ private final class RouteTimings: @unchecked Sendable {
         lock.lock()
         seconds[route] = elapsed
         lock.unlock()
-    }
-
-    func elapsed(_ route: Int) -> TimeInterval {
-        lock.lock()
-        defer { lock.unlock() }
-        return seconds[route, default: 0]
     }
 
     func report(count: Int) {
@@ -71,11 +120,6 @@ private final class PlaybackRun: @unchecked Sendable {
             let page = try await api.home(feed: "hot", offset: 0)
             guard let drama = page.dramas.first else { throw MediaError.unavailable }
             let detail = try await api.detail(drama: drama)
-            if CommandLine.arguments.contains("--switches") {
-                stage = "episode-switches"
-                try await measureSwitches(detail: detail, api: api, cacheRoot: cacheRoot)
-                return
-            }
             guard let episode = detail.episodes.first else { throw MediaError.unavailable }
             let requested = CommandLine.arguments.first(where: { $0.hasPrefix("--episode=") })?.dropFirst("--episode=".count).description ?? episode.id
             let seriesID = detail.episodes.contains(where: { $0.id == requested }) ? detail.drama.id : nil
@@ -135,83 +179,17 @@ private final class PlaybackRun: @unchecked Sendable {
             exit(1)
         }
     }
-    private static func measureSwitches(detail: DramaDetail, api: DramaAPI, cacheRoot: URL) async throws {
-        guard detail.episodes.count >= 4 else { throw MediaError.unavailable }
-        for warmed in [false, true] {
-            let cache = ProgressiveCache(root: cacheRoot.appendingPathComponent(warmed ? "warm" : "cold"))
-            // Establish the same starting episode in both passes before timing three subsequent selections.
-            for (index, episode) in detail.episodes.prefix(4).enumerated() {
-                let usePrefetch = warmed && index > 0
-                let clock = ContinuousClock()
-                let addressStart = clock.now
-                let track = try await api.track(episodeID: episode.id, seriesID: detail.drama.id)
-                let addressTime = addressStart.duration(to: clock.now)
-                let deadline = track.prefetchDeadline()
-                let timing = RouteTimings()
-                let openStart = clock.now
-                let source = try await ProgressiveSource.open(track: track, episodeID: episode.id, cache: cache,
-                    prefetch: usePrefetch, bootstrapTiming: { timing.record(0, $0) }, indexTiming: { timing.record(1, $0) })
-                let openTime = openStart.duration(to: clock.now)
-                let prepared = await source.metrics()
-                let switchStart = usePrefetch ? clock.now : addressStart
-                do {
-                    guard !usePrefetch || deadline > Date() else { throw MediaError.unavailable }
-                    let playback = try await ProgressivePlayback.make(source: source)
-                    defer { playback.close() }
-                    if usePrefetch { await source.activate(readAhead: true, progress: { _, _ in }) }
-                    let preparedPlayer = usePrefetch ? try await preroll(url: playback.url) : nil
-                    let switchStart = usePrefetch ? clock.now : switchStart
-                    let frameStart = clock.now
-                    _ = try await play(url: playback.url, prepared: preparedPlayer)
-                    let frame = clock.now
-                    if index > 0 {
-                        let route = timing.elapsed(0) * 1_000
-                        let indexTime = timing.elapsed(1) * 1_000
-                        let prefix = max(0, milliseconds(openTime) - route - indexTime)
-                        print(String(format: "mode=%@ switch=%d track_ms=%.1f route_ms=%.1f index_ms=%.1f first_frame_ms=%.1f total_ms=%.1f prefetch_track_ms=%.1f prefetch_route_ms=%.1f prefetch_index_ms=%.1f prefetch_prefix_ms=%.1f prefetch_bytes=%d",
-                            warmed ? "warm" : "cold", index, warmed ? 0 : milliseconds(addressTime), warmed ? 0 : route,
-                            warmed ? 0 : indexTime, milliseconds(frameStart.duration(to: frame)),
-                            milliseconds(switchStart.duration(to: frame)), warmed ? milliseconds(addressTime) : 0,
-                            warmed ? route : 0, warmed ? indexTime : 0, warmed ? prefix : 0, warmed ? prepared.networkBytes : 0))
-                    }
-                } catch {
-                    await source.close()
-                    throw error
-                }
-                await source.close()
-            }
-        }
-        print("PASS live episode switches")
-    }
-
-    @MainActor private static func preroll(url: URL) async throws -> AVPlayer {
-        let player = AVPlayer(playerItem: AVPlayerItem(url: url))
-        player.isMuted = true
-        let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(15)
-        while player.status != .readyToPlay {
-            guard player.status != .failed, clock.now < deadline else { throw MediaError.unavailable }
-            try await Task.sleep(for: .milliseconds(40))
-        }
-        player.preroll(atRate: 1) { _ in }
-        while player.currentItem?.isPlaybackLikelyToKeepUp != true,
-              player.currentItem?.isPlaybackBufferFull != true, clock.now < deadline {
-            try await Task.sleep(for: .milliseconds(40))
-        }
-        player.cancelPendingPrerolls()
-        return player
-    }
-
-    @MainActor private static func play(url: URL, fullSpeed: Bool = false, prepared: AVPlayer? = nil,
+    @MainActor private static func play(url: URL, fullSpeed: Bool = false,
                                               didDecode: (TimeInterval) async -> Void = { _ in }) async throws
-        -> (firstFrame: TimeInterval, duration: Double, waits: Int) {
-        let player = prepared ?? AVPlayer(playerItem: AVPlayerItem(url: url))
+        -> (firstFrame: TimeInterval, playingAt: TimeInterval, duration: Double, waits: Int) {
+        let player = AVPlayer(playerItem: AVPlayerItem(url: url))
         guard let item = player.currentItem else { throw MediaError.invalidMedia }
         player.isMuted = true
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
         item.add(output)
         let start = ProcessInfo.processInfo.systemUptime
         var firstFrame: TimeInterval?
+        var playingAt: TimeInterval?
         let run = PlaybackRun()
         let end = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { _ in
             run.didEnd()
@@ -234,6 +212,7 @@ private final class PlaybackRun: @unchecked Sendable {
             let position = player.currentTime()
             let duration = item.duration.seconds
             let now = ProcessInfo.processInfo.systemUptime
+            if playingAt == nil, player.timeControlStatus == .playing, position.seconds > 0 { playingAt = now }
             guard now - start < (firstFrame == nil ? 30 : max(60, duration + 30)) else { throw MediaError.transport }
             if firstFrame == nil, duration.isFinite, duration > 0,
                output.copyPixelBuffer(forItemTime: position, itemTimeForDisplay: nil) != nil {
@@ -241,15 +220,13 @@ private final class PlaybackRun: @unchecked Sendable {
                 run.didDecode()
                 await didDecode(now)
             }
-            if let firstFrame {
+            if let firstFrame, let playingAt {
                 let snapshot = run.snapshot()
-                if !fullSpeed || snapshot.ended { return (firstFrame, duration, snapshot.waits) }
+                if !fullSpeed || snapshot.ended { return (firstFrame, playingAt, duration, snapshot.waits) }
             }
         }
     }
 
-    private static func milliseconds(_ duration: Duration) -> Double {
-        let value = duration.components
-        return Double(value.seconds) * 1_000 + Double(value.attoseconds) / 1e15
-    }
 }
+
+#endif

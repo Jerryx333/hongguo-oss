@@ -34,9 +34,9 @@ final class ProgressivePlayback: @unchecked Sendable {
         }
     }
 
-    func cacheCompleted(track: VideoTrack, episodeID: String) async throws {
+    func cacheCompleted(track: VideoTrack, episodeID: String, preparer: MediaPreparer = .shared) async throws {
         try await source.waitUntilComplete()
-        try await MediaPreparer.shared.storeCompleted(source: source, track: track, episodeID: episodeID)
+        try await preparer.storeCompleted(source: source, track: track, episodeID: episodeID)
     }
 
     func pause() { command { await $0.setPaused(true) } }
