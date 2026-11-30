@@ -6,6 +6,7 @@ import CryptoKit
 actor ProgressiveCache {
     static let shared = ProgressiveCache()
     static let blockSize = 256 * 1024
+    static let memoryBlockLimit = 16
     private let root: URL
     private let limit: Int
     private var leases: [String: Int] = [:]

@@ -31,6 +31,7 @@ final class PlayerSession: ObservableObject {
     private var warmURL: URL?
     private var warmEpisodeID: String?
     private var currentURL: URL?
+    private var foregroundReadAhead = true
     private var currentStream: ProgressivePlayback?
     private var periodic: Any?
     private var observations: [NSKeyValueObservation] = []
@@ -90,6 +91,7 @@ final class PlayerSession: ObservableObject {
                             Task { @MainActor in guard let self, self.playID == ticket, !self.stopped else { return }; self.stage = name; self.progress = fraction.isFinite ? min(max(fraction, 0), 1) : 0 }
                         }
                         guard let self, self.playID == ticket, !self.stopped, !Task.isCancelled else { stream.close(); return }
+                        stream.setReadAheadAllowed(self.foregroundReadAhead)
                         self.currentStream = stream
                         item = AVPlayerItem(asset: stream.asset)
                         item.preferredForwardBufferDuration = 3
@@ -114,7 +116,7 @@ final class PlayerSession: ObservableObject {
         observations.append(item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             Task { @MainActor in
                 guard let self, self.playID == ticket else { return }
-                if item.status == .failed { self.error = "视频播放失败，请重试或选择其他集。"; self.buffering = false; self.isPlaying = false }
+                if item.status == .failed { self.error = "视频播放失败，请重试或选择其他集。"; self.buffering = false; self.isPlaying = false; self.currentStream?.pause() }
                 let length = item.duration.seconds
                 if length.isFinite && length > 0 { self.duration = length }
             }
@@ -181,7 +183,7 @@ final class PlayerSession: ObservableObject {
     func setSeeking(_ editing: Bool) {
         endHold()
         if editing { previewPosition = position; scrubbing = true }
-        else { scrubbing = false; finished = false; endMessage = nil; player?.seek(to: CMTime(seconds: max(0, previewPosition), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero); position = previewPosition; saveProgress() }
+        else { scrubbing = false; finished = false; endMessage = nil; currentStream?.seek(); player?.seek(to: CMTime(seconds: max(0, previewPosition), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero); position = previewPosition; saveProgress() }
     }
     func next() { guard index + 1 < detail.episodes.count else { endMessage = "已到最后一集"; return }; go(to: index + 1) }
     func previous() { guard index > 0 else { endMessage = "已经是第一集"; return }; go(to: index - 1) }
@@ -195,22 +197,29 @@ final class PlayerSession: ObservableObject {
         endHold()
         if !resumeAfterGesture { resumeAfterGesture = isPlaying || (player?.rate ?? 0) > 0 }
         player?.pause()
+        if resumeAfterGesture { currentStream?.pause() }
     }
     func releaseGesture() {
         let resume = resumeAfterGesture; resumeAfterGesture = false
         guard resume, !stopped, !finished, error == nil, let player else { return }
-        endMessage = nil; player.playImmediately(atRate: app.speed)
+        endMessage = nil; currentStream?.resume(); player.playImmediately(atRate: app.speed)
     }
     func retry() { load(index: index, startAt: position) }
     func suspend() {
         resumeAfterGesture = false; pause(); saveProgress(flush: true); cancelWarm()
         if preparing { requestTask?.cancel(); playID = UUID(); preparing = false; error = "播放准备已暂停，回到前台后可重试。" }
     }
+    func setForegroundReadAhead(_ allowed: Bool) {
+        foregroundReadAhead = allowed
+        currentStream?.setReadAheadAllowed(allowed)
+        if !allowed { cancelWarm(); prefetchStarted = false }
+    }
+    func qualityChanged() { cancelWarm(); prefetchStarted = false }
     func preferencesChanged() { if !app.preloadNext { cancelWarm(); prefetchStarted = false } }
 
     private func ended() {
         if rendered { AccountService.shared.observePlayback(drama: detail.drama, episode: episode, position: duration, duration: duration, token: accountToken, force: true) }
-        endHold(); isPlaying = false; position = 0; finished = true
+        endHold(); currentStream?.pause(); isPlaying = false; position = 0; finished = true
         if recordsLocalHistory { app.library.updatePosition(dramaID: detail.drama.id, episodeID: episode.id, position: 0); app.library.flush() }
         if index + 1 < detail.episodes.count { if app.autoNext { next() } else { endMessage = "本集已播完，上滑观看下一集" } }
         else { endMessage = "已播完最后一集"; Task { await advanceSeason() } }
@@ -229,7 +238,7 @@ final class PlayerSession: ObservableObject {
     }
 
     private func prefetchIfReady() {
-        guard app.preloadNext, rendered, isPlaying, !prefetchStarted, index + 1 < detail.episodes.count,
+        guard foregroundReadAhead, app.preloadNext, rendered, isPlaying, !prefetchStarted, index + 1 < detail.episodes.count,
               currentStream == nil || progress >= 0.999 else { return }
         prefetchStarted = true
         let next = detail.episodes[index + 1], ticket = playID

@@ -5,6 +5,9 @@ struct MediaRangeReply: Sendable {
     let data: Data
     let total: Int
     var representationDigests: [String: Data] = [:]
+    var startedAt: TimeInterval = 0
+    var firstByteAt: TimeInterval = 0
+    var completedAt: TimeInterval = 0
 }
 
 /// One session per selected rendition. After the first read, a mirror must identify
@@ -77,6 +80,8 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private var failure: Error?
     private var bytes = Data()
     private var total = 0
+    private var startedAt: TimeInterval = 0
+    private var firstByteAt: TimeInterval = 0
     private var expected = 0
     private var representationDigests: [String: Data] = [:]
 
@@ -126,6 +131,7 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
         let task = session.dataTask(with: request); self.task = task
+        startedAt = ProcessInfo.processInfo.systemUptime
         lock.unlock(); task.resume()
     }
     private func cancel() { lock.lock(); cancelled = true; let task = task; lock.unlock(); task?.cancel() }
@@ -194,6 +200,7 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard failure == nil else { return }
         guard data.count <= expected - bytes.count else { failure = MediaError.invalidMedia; dataTask.cancel(); return }
+        if bytes.isEmpty { firstByteAt = ProcessInfo.processInfo.systemUptime }
         bytes.append(data)
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -209,7 +216,8 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
             } else { completion?.resume(throwing: MediaError.unavailable) }
         }
         else if total > 0, bytes.count == expected {
-            completion?.resume(returning: MediaRangeReply(data: bytes, total: total, representationDigests: representationDigests))
+            completion?.resume(returning: MediaRangeReply(data: bytes, total: total, representationDigests: representationDigests,
+                startedAt: startedAt, firstByteAt: firstByteAt, completedAt: ProcessInfo.processInfo.systemUptime))
         }
         else { completion?.resume(throwing: MediaError.invalidMedia) }
         session.finishTasksAndInvalidate(); self.session = nil

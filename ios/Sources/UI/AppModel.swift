@@ -77,6 +77,7 @@ final class AppModel: ObservableObject {
     /// 沉浸暗场's video feed stays dark in every mode, including its status bar and tab bar.
     @Published var feedOnScreen = false
     @Published var autoNext: Bool { didSet { UserDefaults.standard.set(autoNext, forKey: "autoNext") } }
+    @Published var prefersHD: Bool { didSet { UserDefaults.standard.set(prefersHD, forKey: VideoTrack.prefersHDKey) } }
     @Published var preloadNext: Bool { didSet { UserDefaults.standard.set(preloadNext, forKey: "preloadNext") } }
     @Published var speed: Float { didSet { UserDefaults.standard.set(speed, forKey: "speed") } }
     /// 弹幕参数快照；每一项落盘一次，键名与 Android 端保持同一语义（coverage 用千分数）。
@@ -123,7 +124,8 @@ final class AppModel: ObservableObject {
         // The old switch 深色模式时自动切换 meant following the system.
         appearanceMode = defaults.string(forKey: "appearanceMode").flatMap(AppearanceMode.init) ?? (defaults.bool(forKey: "followSystemDark") ? .system : nil)
         autoNext = defaults.object(forKey: "autoNext") as? Bool ?? true
-        preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? false
+        prefersHD = defaults.bool(forKey: VideoTrack.prefersHDKey)
+        preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? true
         let saved = defaults.float(forKey: "speed")
         speed = [Float(0.5), 0.75, 1, 1.25, 1.5, 2].contains(saved) ? saved : 1
         danmaku = Self.loadDanmaku(defaults).normalized()

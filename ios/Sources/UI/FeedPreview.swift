@@ -77,10 +77,10 @@ final class FeedPreview: ObservableObject {
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = stream == nil
         observations.append(item.observe(\.status, options: [.new]) { [weak self] item, _ in
-            Task { @MainActor in guard let self, self.ticket == ticket, item.status == .failed else { return }; self.failed = true }
+            Task { @MainActor in guard let self, self.ticket == ticket, item.status == .failed else { return }; self.failed = true; self.stream?.pause() }
         })
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            Task { @MainActor in guard let self, self.ticket == ticket else { return }; self.endHold(); self.ended = true; self.paused = true }
+            Task { @MainActor in guard let self, self.ticket == ticket else { return }; self.endHold(); self.ended = true; self.paused = true; self.stream?.pause() }
         }
         self.player = player
         player.play()

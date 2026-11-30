@@ -44,6 +44,7 @@ enum WebEpisodeDuration: Equatable, Sendable {
 }
 
 struct VideoTrack: Sendable {
+    static let prefersHDKey = "playback.prefersHD"
     let url: URL
     let spadeA: String
     let encrypted: Bool

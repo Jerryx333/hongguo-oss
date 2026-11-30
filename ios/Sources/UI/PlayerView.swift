@@ -122,6 +122,7 @@ struct PlayerScreen: View {
             // Only a real move to the background pauses: an episode that is playing then goes on in the small window
             // (the system starts it as the app leaves), and anything else stops as before.
             .onChange(of: scenePhase) { _, phase in
+                session.setForegroundReadAhead(phase != .background)
                 guard phase == .background, !surface.pipActive, !surface.pipStarting else { return }
                 Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(700))
@@ -140,6 +141,7 @@ struct PlayerScreen: View {
             }
             .onChange(of: episodesVisible) { _, shown in if shown { session.endHold() } }
             .onChange(of: speedsVisible) { _, shown in if shown { session.endHold() } }
+            .onChange(of: session.app.prefersHD) { _, _ in session.qualityChanged() }
             .onChange(of: session.app.preloadNext) { _, _ in session.preferencesChanged() }
             // Anything the viewer has to act on brings the controls back: an error, the end of the last episode, a pause they did not ask for.
             .onChange(of: session.error) { _, error in if error != nil { cleanScreen = false } }

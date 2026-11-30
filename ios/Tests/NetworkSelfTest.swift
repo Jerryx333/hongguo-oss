@@ -351,6 +351,27 @@ import JavaScriptCore
             videoRow("h265", "https://v3.qznovelvod.com/other.mp4", 720)]])
         precondition(singleRow.backupURLs.map(\.absoluteString) == ["https://v2.fqnovelvod.com/same.mp4"])
         do {
+            let preferences = UserDefaults.standard
+            let previous = preferences.object(forKey: VideoTrack.prefersHDKey)
+            defer { preferences.set(previous, forKey: VideoTrack.prefersHDKey) }
+            preferences.removeObject(forKey: VideoTrack.prefersHDKey)
+            let plain: [String: Any] = ["encrypt_info": ["encrypt": false]]
+            let hevc = videoRow("h265", "https://v1.qznovelvod.com/720-hevc.mp4", 720).merging(plain) { $1 }
+            let avc = videoRow("h264", "https://v1.qznovelvod.com/720-avc.mp4", 720).merging(plain) { $1 }
+            let ultra = videoRow("h264", "https://v1.qznovelvod.com/1440.mp4", 1440)
+            let selected = try await trackAPI.modelTrack(["video_list": [mirrored, hevc, ultra]])
+            precondition(selected.definition == "720p", "720p must win across codecs")
+            let tied = try await trackAPI.modelTrack(["video_list": [hevc, avc]])
+            precondition(tied.url.lastPathComponent == "720-avc.mp4", "H.264 must win within the same quality")
+            let sd = videoRow("h264", "https://v1.qznovelvod.com/540.mp4", 540).merging(plain) { $1 }
+            let closest = try await trackAPI.modelTrack(["video_list": [ultra, mirrored, sd]])
+            precondition(closest.definition == "540p", "Choose the closest supported quality below the ceiling")
+            preferences.set(true, forKey: VideoTrack.prefersHDKey)
+            let hd = try await trackAPI.modelTrack(["video_list": [mirrored, avc, ultra]])
+            precondition(hd.definition == "1080p", "The persisted HD preference must select 1080p")
+            print("PASS 720p default, 1080p preference, and codec and distance ordering")
+        }
+        do {
             _ = try await trackAPI.modelTrack(["video_list":[videoRow("bytevc2","https://v1.qznovelvod.com/a.mp4",1080)]])
             fatalError("A ByteVC2-only episode has no playable track")
         } catch { precondition(error.localizedDescription.contains("ByteVC2")) }

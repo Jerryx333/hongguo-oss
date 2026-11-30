@@ -411,6 +411,7 @@ actor DramaAPI {
     /// `acceptUndeclared`: rows whose encrypt_info carries no encrypt flag at all are taken as plain; the media index
     /// is checked separately before playback.
     private func selectTrack(_ info: [String: Any], requireEncryption: Bool, minimumPixels: Int, acceptUndeclared: Bool = false) throws -> VideoTrack {
+        let target = UserDefaults.standard.bool(forKey: VideoTrack.prefersHDKey) ? 1080 : 720
         let rawList = info["video_list"]
         let items = (rawList as? [Any] ?? Array(ProtocolJSON.dictionary(rawList).values)).map { ProtocolJSON.dictionary($0) }
         let compatible = items.compactMap { item -> (item: [String: Any], rank: Int, pixels: Int, shortSide: Int, quality: String)? in
@@ -420,21 +421,31 @@ actor DramaAPI {
             let quality = firstText(item["quality_desc"],item["definition"],meta["definition"],item["height"],item["vheight"])
             let width = ProtocolJSON.integer(item["vwidth"] ?? item["width"] ?? meta["width"]), height = ProtocolJSON.integer(item["vheight"] ?? item["height"] ?? meta["height"])
             let shortSide = width > 0 && height > 0 ? min(width,height) : 0
-            let pixels = shortSide > 0 ? shortSide : Int(quality.filter(\.isNumber)) ?? 0
+            let tag = quality.lowercased()
+            let named = Int(tag.hasSuffix("p") ? String(tag.dropLast()) : tag) ?? 0
+            let aliases = ["2k": 1440, "4k": 2160, "8k": 4320]
+            let pixels = shortSide > 0 ? shortSide : aliases[tag] ?? named
+            guard pixels <= 1080 else { return nil }
             return (item,rank,pixels,shortSide,quality)
-        }.sorted { $0.rank == $1.rank ? $0.pixels > $1.pixels : $0.rank < $1.rank }
+        }.sorted {
+            let leftDistance = $0.pixels > 0 ? abs($0.pixels - target) : Int.max
+            let rightDistance = $1.pixels > 0 ? abs($1.pixels - target) : Int.max
+            if leftDistance != rightDistance { return leftDistance < rightDistance }
+            if $0.pixels != $1.pixels { return $0.pixels < $1.pixels }
+            return $0.rank < $1.rank
+        }
         // Only the fallback compatibility requests have been seen to change the codec (see fallbackTrack).
         if compatible.isEmpty, items.contains(where: { ["bytevc2","bvc2"].contains(firstText($0["codec_type"],ProtocolJSON.dictionary($0["video_meta"])["codec_type"]).lowercased()) }) {
             throw ByteVC2Only()
         }
         let rows = compatible.filter { minimumPixels == 0 || $0.shortSide >= minimumPixels }
-        var incomplete = false
+        var incompleteMinimum: Int?
         let seedText = ProtocolJSON.text(info["key_seed"]), seed = Self.base64(seedText)
         for row in rows {
             let encryptInfo = ProtocolJSON.dictionary(row.item["encrypt_info"]), spade = firstText(row.item["spade_a"],encryptInfo["spade_a"])
             if requireEncryption && spade.isEmpty && !["false","0"].contains(ProtocolJSON.text(encryptInfo["encrypt"]).lowercased())
                 && !(acceptUndeclared && encryptInfo["encrypt"] == nil) {
-                if encryptInfo["encrypt"] == nil { incomplete = true }
+                if encryptInfo["encrypt"] == nil, incompleteMinimum == nil { incompleteMinimum = row.shortSide }
                 continue
             }
             if !spade.isEmpty && (try? SpadeKey.decode(spade)) == nil { continue }
@@ -455,7 +466,7 @@ actor DramaAPI {
                                   definition: row.quality, backupURLs: Array(urls.dropFirst()))
             }
         }
-        if incomplete, let best = rows.first { throw IncompleteEncryption(minimumPixels: best.shortSide) }
+        if let incompleteMinimum { throw IncompleteEncryption(minimumPixels: incompleteMinimum) }
         throw HGError.message("当前分集的播放地址或解密信息暂时不可用")
     }
 

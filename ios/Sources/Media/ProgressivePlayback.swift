@@ -11,6 +11,7 @@ final class ProgressivePlayback: NSObject, AVAssetResourceLoaderDelegate, @unche
     private let queue = DispatchQueue(label: "com.ooiua.hongguo.progressive-loader")
     private var requests: [ObjectIdentifier: (AVAssetResourceLoadingRequest, Task<Void, Never>)] = [:]
     private var closed = false
+    private var sourceCommand: Task<Void, Never>?
 
     private init(source: ProgressiveSource, length: Int) {
         self.source = source; self.length = length
@@ -52,7 +53,8 @@ final class ProgressivePlayback: NSObject, AVAssetResourceLoaderDelegate, @unche
         }
         guard start <= end else { request.finishLoading(with: MediaError.invalidMedia); return true }
         let identifier = ObjectIdentifier(request)
-        let task = Task { [weak self, source] in
+        let task = Task { [weak self, source, sourceCommand] in
+            await sourceCommand?.value
             var position = start
             do {
                 while position < end {
@@ -93,8 +95,21 @@ final class ProgressivePlayback: NSObject, AVAssetResourceLoaderDelegate, @unche
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, didCancel request: AVAssetResourceLoadingRequest) {
         requests.removeValue(forKey: ObjectIdentifier(request))?.1.cancel()
     }
-    func pause() { Task { await source.setPaused(true) } }
-    func resume() { Task { await source.setPaused(false) } }
+    func pause() { command { await $0.setPaused(true) } }
+    func resume() { command { await $0.setPaused(false) } }
+    func seek() { command { await $0.resetReadAhead() } }
+    func setReadAheadAllowed(_ allowed: Bool) { command { await $0.setReadAheadAllowed(allowed) } }
+
+    private func command(_ operation: @escaping @Sendable (ProgressiveSource) async -> Void) {
+        queue.async { [self] in
+            guard !closed else { return }
+            let previous = sourceCommand
+            sourceCommand = Task { [source] in
+                await previous?.value
+                await operation(source)
+            }
+        }
+    }
     func close() {
         queue.async { [self] in
             guard !closed else { return }; closed = true
