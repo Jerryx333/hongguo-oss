@@ -5,6 +5,46 @@ import XCTest
 
 @MainActor
 final class LiveProgressiveSmoke: XCTestCase {
+    func testFeed() throws {
+        continueAfterFailure = false
+        guard ProcessInfo.processInfo.environment["HONGGUO_LIVE_FEED"] == "1" else {
+            throw XCTSkip("通过 scripts/test-progressive-live.sh --live --feed 显式启动")
+        }
+        let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        app.launchArguments = ["--live", "--feed", "-theme", "immersive", "-hasChosenTheme", "YES",
+                               "-updates.checkOnLaunch", "NO"]
+        for dwell in [3.0, 1.0] {
+            let launchedAt = ProcessInfo.processInfo.systemUptime
+            app.launch()
+            let feed = app.scrollViews["immersive_feed"]
+            let probe = app.staticTexts["feed.probe"]
+            XCTAssertTrue(feed.waitForExistence(timeout: 40))
+            var previousID = "-"
+            for index in 0..<10 {
+                let start = index == 0 ? launchedAt : ProcessInfo.processInfo.systemUptime
+                if index > 0 { feed.swipeUp(velocity: .fast) }
+                let departedID = previousID
+                let page = NSPredicate { _, _ in
+                    let fields = probe.label.split(separator: " ")
+                    return fields.count == 4 && fields[0] != "-" && fields[0] != departedID
+                }
+                XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: page, object: nil)], timeout: 15), .completed)
+                Thread.sleep(forTimeInterval: dwell)
+                let fields = probe.label.split(separator: " ").map(String.init)
+                XCTAssertEqual(fields.count, 4)
+                previousID = fields[0]
+                XCTAssertTrue(["prerolled", "prefetched", "cold", "pending"].contains(fields[1]))
+                func milliseconds(_ field: String) -> String {
+                    guard let time = Double(field) else { return "-" }
+                    return String(Int(max(0, time - start) * 1000))
+                }
+                let mode = fields[1] == "pending" ? "cold" : fields[1]
+                print("feed_dwell_s=\(dwell) page=\(index + 1) drama=\(fields[0]) mode=\(mode) first_frame_ms=\(milliseconds(fields[2])) playing_ms=\(milliseconds(fields[3]))")
+            }
+            app.terminate()
+        }
+    }
+
     func testSwitches() throws {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")

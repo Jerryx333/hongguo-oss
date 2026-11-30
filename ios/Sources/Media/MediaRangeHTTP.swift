@@ -32,7 +32,7 @@ actor MediaRangeSession {
         case finished(Int, Result<MediaRangeReply, Error>)
     }
 
-    func bootstrap(_ range: Range<Int>, bounded: Bool = false, preferPrimary: Bool = false, timing: @escaping @Sendable (Int, TimeInterval?) -> Void) async throws -> MediaRangeReply {
+    func bootstrap(_ range: Range<Int>, bounded: Bool = false, preferPrimary: Bool = false, retryPreferredUnavailable: Bool = false, timing: @escaping @Sendable (Int, TimeInterval?) -> Void) async throws -> MediaRangeReply {
         if urls.count == 1 {
             let reply = try await read(range, attempts: bounded ? 1 : 5)
             timing(0, reply.firstByteAt - reply.startedAt)
@@ -45,7 +45,7 @@ actor MediaRangeSession {
                 origin = 0; preferred = 0; total = reply.total; digests = reply.representationDigests
                 return reply
             } catch is CancellationError { throw CancellationError() }
-            catch MediaError.unavailable { stopped = true; throw MediaError.unavailable }
+            catch MediaError.unavailable where !retryPreferredUnavailable { stopped = true; throw MediaError.unavailable }
             catch { try Task.checkCancellation() }
         }
         let (events, sink) = AsyncStream<ProbeEvent>.makeStream()

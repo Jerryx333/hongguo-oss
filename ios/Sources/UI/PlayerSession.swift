@@ -747,15 +747,7 @@ final class PlayerSession: ObservableObject {
         preparation.cancel()
         let speed = app.speed
         prerollTask = Task { [weak player] in
-            for _ in 0..<100 {
-                guard !Task.isCancelled, let player else { return }
-                if player.status == .readyToPlay {
-                    player.preroll(atRate: speed) { _ in }
-                    return
-                }
-                if player.status == .failed || player.currentItem?.status == .failed { return }
-                try? await Task.sleep(for: .milliseconds(50))
-            }
+            await prerollPlayer(rate: speed, player: { player })
         }
     }
 

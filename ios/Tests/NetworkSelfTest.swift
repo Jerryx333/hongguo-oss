@@ -369,7 +369,15 @@ import JavaScriptCore
             preferences.set(true, forKey: VideoTrack.prefersHDKey)
             let hd = try await trackAPI.modelTrack(["video_list": [mirrored, avc, ultra]])
             precondition(hd.definition == "1080p", "The persisted HD preference must select 1080p")
-            print("PASS 720p default, 1080p preference, and codec and distance ordering")
+            let low = videoRow("h264", "https://v1.qznovelvod.com/480.mp4", 480).merging(plain) { $1 }
+            let near = videoRow("h264", "https://v1.qznovelvod.com/600.mp4", 600).merging(plain) { $1 }
+            let preview540 = try await trackAPI.modelTrack(["video_list": [mirrored, avc, near, low, sd]], preview: true)
+            let preview480 = try await trackAPI.modelTrack(["video_list": [mirrored, avc, near, low]], preview: true)
+            let previewNearest = try await trackAPI.modelTrack(["video_list": [mirrored, avc, near]], preview: true)
+            let previewOversized = try? await trackAPI.modelTrack(["video_list": [mirrored, ultra]], preview: true)
+            precondition(preview540.definition == "540p" && preview480.definition == "480p")
+            precondition(previewNearest.definition == "600p" && previewOversized == nil)
+            print("PASS 720p default, 1080p preference, preview 540/480 with a 720p ceiling, and codec and distance ordering")
         }
         do {
             _ = try await trackAPI.modelTrack(["video_list":[videoRow("bytevc2","https://v1.qznovelvod.com/a.mp4",1080)]])

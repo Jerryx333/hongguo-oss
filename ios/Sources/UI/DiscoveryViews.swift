@@ -162,7 +162,17 @@ private struct ImmersiveFeed: View {
                 topBar.padding(.top, insets.top).padding(.leading, insets.leading).padding(.trailing, insets.trailing)
             }.ignoresSafeArea()
         }
+        #if DEBUG && targetEnvironment(simulator)
+        .overlay(alignment: .topLeading) {
+            if FeedPreview.probeEnabled {
+                Text(verbatim: preview.probe)
+                    .font(.caption2.monospaced()).foregroundStyle(.white).background(.black)
+                    .accessibilityIdentifier("feed.probe").allowsHitTesting(false)
+            }
+        }
+        #endif
         .onChange(of: current) { _, _ in prefetch(); syncPreview() }
+        .onChange(of: loader.dramas.count) { _, _ in syncPreview() }
         .onChange(of: loader.dramas.first?.id) { _, _ in current = loader.dramas.first?.id; syncPreview() }
         // Only the visible, foreground feed plays: pushing a page, switching tab, opening the full player or
         // backgrounding releases the preview, and coming back starts the current page again.
@@ -174,7 +184,7 @@ private struct ImmersiveFeed: View {
 
     private func syncPreview() {
         guard visible, scenePhase == .active, model.playback == nil, loader.dramas.indices.contains(index) else { preview.stop(); return }
-        preview.play(loader.dramas[index])
+        preview.show(loader.dramas, at: index)
     }
 
     private var index: Int { current.flatMap { id in loader.dramas.firstIndex { $0.id == id } } ?? 0 }
@@ -252,7 +262,8 @@ private struct ImmersivePage: View {
                 }.opacity(active && preview.rendered ? 0 : 1)
             }.clipped()
             if active, let player = preview.player {
-                PlayerLayerView(player: player) { preview.markRendered() }.opacity(preview.rendered ? 1 : 0)
+                PlayerLayerView(player: player) { preview.markRendered(player) }
+                    .id(ObjectIdentifier(player)).opacity(preview.rendered ? 1 : 0)
             }
             if active && preview.player != nil {
                 FeedGestureView(tap: preview.toggle, holdBegan: preview.beginHold, holdEnded: preview.endHold)

@@ -41,6 +41,19 @@ final class ProgressivePlayback: @unchecked Sendable {
 
     func pause() { command { await $0.setPaused(true) } }
     func resume() { command { await $0.setPaused(false) } }
+    func activatePreview(onDemandMiss: @escaping @Sendable () -> Void) async {
+        await withCheckedContinuation { continuation in
+            server.command(onClosed: { continuation.resume() }) { [source] in
+                await source.activate(readAhead: true, onDemandMiss: onDemandMiss) { _, _ in }
+                await source.setPaused(false)
+                continuation.resume()
+            }
+        }
+    }
+
+    func parkForPreview() {
+        command { await $0.parkForPreview() }
+    }
     func seek() { command { await $0.prioritizeSeek() } }
     func setReadAheadAllowed(_ allowed: Bool) { command { await $0.setReadAheadAllowed(allowed) } }
     private func command(_ operation: @escaping @Sendable (ProgressiveSource) async -> Void) {
@@ -222,9 +235,9 @@ final class LoopbackMediaServer: @unchecked Sendable {
         client.connection.cancel()
     }
 
-    func command(_ operation: @escaping @Sendable () async -> Void) {
+    func command(onClosed: @escaping @Sendable () -> Void = {}, _ operation: @escaping @Sendable () async -> Void) {
         queue.async { [self] in
-            guard !closed else { return }
+            guard !closed else { onClosed(); return }
             let previous = sourceCommand
             sourceCommand = Task { await previous?.value; await operation() }
         }
