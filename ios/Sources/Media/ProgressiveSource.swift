@@ -54,21 +54,39 @@ actor ProgressiveSource {
     }
     private var defersUncachedReads = false
 
+    struct StartupTiming: Sendable {
+        let route: TimeInterval?
+        let index: TimeInterval
+        let firstBlock: TimeInterval
+        let firstByte: TimeInterval?
+        let networkProtocol: String?
+        let reusedConnection: Bool?
+    }
+
+    private(set) var startupTiming: StartupTiming?
+
     static func open(track: VideoTrack, episodeID: String, cache: ProgressiveCache = .shared,
                      fetch: Fetch? = nil, configuration: URLSessionConfiguration? = nil,
                      prefetch: Bool = false, prefetchPrefix: Bool = true, preferPrimary: Bool = false, retryPreferredUnavailable: Bool = false,
+                     useRememberedRoute: Bool = false,
                      bootstrapTiming: @escaping @Sendable (TimeInterval) -> Void = { _ in },
                      indexTiming: @escaping @Sendable (TimeInterval) -> Void = { _ in },
                      routeTiming: @escaping @Sendable (Int, TimeInterval?) -> Void = { _, _ in },
                      progress: @Sendable @escaping (String, Double) -> Void = { _, _ in }) async throws -> ProgressiveSource {
         guard !episodeID.isEmpty, episodeID.count <= 64, MediaRangeHTTP.allowed(track.url) else { throw MediaError.unavailable }
-        let ranges = MediaRangeSession(url: track.url, backups: track.backupURLs, configuration: configuration)
+        let remembered = fetch == nil && configuration == nil && useRememberedRoute
+            ? MediaConnections.remembered(for: track.url) : nil
+        let routed = track.preferringRoute(remembered)
+        let ranges = MediaRangeSession(url: routed.url, backups: routed.backupURLs, configuration: configuration)
         let provider: Fetch = fetch ?? { range in try await ranges.read(range) }
         let source = ProgressiveSource(cache: cache, ranges: fetch == nil ? ranges : nil, fetch: provider, progress: progress)
         return try await withTaskCancellationHandler(operation: {
             do {
-                try await source.initialize(track: track, episodeID: episodeID, prefetch: prefetch, prefetchPrefix: prefetchPrefix, preferPrimary: preferPrimary, retryPreferredUnavailable: retryPreferredUnavailable, bootstrapTiming: bootstrapTiming, indexTiming: indexTiming, routeTiming: routeTiming)
+                try await source.initialize(track: track, episodeID: episodeID, prefetch: prefetch, prefetchPrefix: prefetchPrefix, preferPrimary: preferPrimary || (remembered != nil && routed.url.host?.lowercased() == remembered), retryPreferredUnavailable: retryPreferredUnavailable, bootstrapTiming: bootstrapTiming, indexTiming: indexTiming, routeTiming: routeTiming)
                 try Task.checkCancellation()
+                if fetch == nil, configuration == nil, useRememberedRoute, let chosen = await source.selectedRoute() {
+                    MediaConnections.remember(chosen, for: track.url)
+                }
                 return source
             } catch { await source.close(); throw error }
         }, onCancel: { Task { await source.close() } })
@@ -134,7 +152,12 @@ actor ProgressiveSource {
             let plain = try HGCrypto.aesCTR(cipher, key: key, iv: probe.iv)
             try MP4Processor.validateStreamProbe(plain, plan: descriptor)
         }
-        indexTiming(ProcessInfo.processInfo.systemUptime - indexStarted)
+        let indexDuration = ProcessInfo.processInfo.systemUptime - indexStarted
+        indexTiming(indexDuration)
+        startupTiming = StartupTiming(route: ranges == nil ? nil : max(0, first.firstByteAt - bootstrapStarted),
+            index: indexDuration, firstBlock: max(0, first.completedAt - first.firstByteAt),
+            firstByte: ranges == nil ? nil : max(0, first.firstByteAt - first.startedAt),
+            networkProtocol: first.networkProtocol, reusedConnection: first.reusedConnection)
         if prefetch, prefetchPrefix {
             for index in 1..<min(4, blockCount) { _ = try await block(index) }
         }

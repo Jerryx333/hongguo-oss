@@ -8,6 +8,88 @@ struct MediaRangeReply: Sendable {
     var startedAt: TimeInterval = 0
     var firstByteAt: TimeInterval = 0
     var completedAt: TimeInterval = 0
+    var networkProtocol: String?
+    var reusedConnection: Bool?
+}
+
+/// Share the connection pool across production ranges and credential-free HEAD requests.
+enum MediaConnections {
+    private static let recentKey = "playback.recentCDN.v1"
+    private static let routesKey = "playback.cdnBySuffix.v1"
+    private static let lock = NSLock()
+    private static var warmed: [String: TimeInterval] = [:]
+    static let session = URLSession(configuration: configuration(.ephemeral))
+    static var http3: Bool { UserDefaults.standard.bool(forKey: "playback.tryHTTP3") }
+
+    static func configuration(_ supplied: URLSessionConfiguration) -> URLSessionConfiguration {
+        let config = supplied.copy() as! URLSessionConfiguration
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = .greatestFiniteMagnitude
+        return config
+    }
+
+    static func warmRecent() {
+        for host in UserDefaults.standard.stringArray(forKey: recentKey) ?? [] {
+            if let url = URL(string: "https://\(host)/") { warm(url) }
+        }
+    }
+
+    static func warm(_ url: URL) {
+        guard MediaRangeHTTP.allowed(url), let host = url.host?.lowercased(),
+              let origin = URL(string: "https://\(host)/") else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        defer { lock.unlock() }
+        warmed = warmed.filter { now - $0.value < 30 }
+        guard warmed[host] == nil else { return }
+        warmed[host] = now
+        var request = URLRequest(url: origin, timeoutInterval: 3)
+        request.httpMethod = "HEAD"
+        request.assumesHTTP3Capable = http3
+        let task = session.dataTask(with: request) { _, _, _ in }
+        task.delegate = NoRedirect.shared
+        task.priority = URLSessionTask.lowPriority
+        task.resume()
+    }
+
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        static let shared = NoRedirect()
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    private static func suffix(_ host: String) -> String {
+        host.split(separator: ".").suffix(2).joined(separator: ".")
+    }
+
+    static func remembered(for url: URL) -> String? {
+        guard let host = url.host?.lowercased() else { return nil }
+        return (UserDefaults.standard.dictionary(forKey: routesKey) as? [String: String])?[suffix(host)]
+    }
+
+    static func remember(_ chosen: URL, for original: URL) {
+        guard MediaRangeHTTP.allowed(chosen), let host = chosen.host?.lowercased(),
+              let originalHost = original.host?.lowercased() else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        let recent = UserDefaults.standard.stringArray(forKey: recentKey) ?? []
+        if recent.first != host {
+            UserDefaults.standard.set(Array(([host] + recent.filter { $0 != host }).prefix(4)), forKey: recentKey)
+        }
+        let routes = UserDefaults.standard.dictionary(forKey: routesKey) as? [String: String] ?? [:]
+        if routes[suffix(originalHost)] != host {
+            var updated = routes
+            updated[suffix(originalHost)] = host
+            UserDefaults.standard.set(updated, forKey: routesKey)
+        }
+    }
 }
 
 /// One session per selected rendition. After the first read, a mirror must identify
@@ -197,7 +279,7 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private var emitted = 0
     private let lock = NSLock()
     private var continuation: CheckedContinuation<MediaRangeReply, Error>?
-    private var session: URLSession?
+    private var ownedSession: URLSession?
     private var task: URLSessionDataTask?
     private var cancelled = false
     private var suspended = false
@@ -210,6 +292,8 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private var startedAt: TimeInterval = 0
     private var firstByteAt: TimeInterval = 0
     private var expected = 0
+    private var networkProtocol: String?
+    private var reusedConnection: Bool?
     private var representationDigests: [String: Data] = [:]
 
     private init(range: Range<Int>, firstByte: (@Sendable (TimeInterval) -> Void)?,
@@ -256,23 +340,25 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         lock.lock()
         if cancelled { lock.unlock(); continuation.resume(throwing: CancellationError()); return }
         self.continuation = continuation
-        let configuration = (supplied?.copy() as? URLSessionConfiguration) ?? .ephemeral
-        configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
-        configuration.urlCredentialStorage = nil; configuration.urlCache = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.timeoutIntervalForRequest = 15
-        // Use a monotonic idle deadline below. Continuous transfers have no
-        // playback-scale total deadline.
-        configuration.timeoutIntervalForResource = .greatestFiniteMagnitude
-        let queue = OperationQueue(); queue.maxConcurrentOperationCount = 1
-        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
-        self.session = session
+        let session: URLSession
+        if let supplied {
+            let queue = OperationQueue()
+            queue.maxConcurrentOperationCount = 1
+            session = URLSession(configuration: MediaConnections.configuration(supplied), delegate: self, delegateQueue: queue)
+            ownedSession = session
+        } else {
+            MediaConnections.warm(url)
+            session = MediaConnections.session
+        }
         var request = URLRequest(url: url)
         request.httpShouldHandleCookies = false
+        request.assumesHTTP3Capable = supplied == nil && MediaConnections.http3
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
-        let task = session.dataTask(with: request); self.task = task
+        let task = session.dataTask(with: request)
+        if supplied == nil { task.delegate = self }
+        self.task = task
         startedAt = ProcessInfo.processInfo.systemUptime
         lastDataAt = startedAt
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
@@ -328,6 +414,7 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
             failure = MediaError.unavailable; completionHandler(nil); return
         }
         var safe = request; safe.httpShouldHandleCookies = false
+        safe.assumesHTTP3Capable = request.assumesHTTP3Capable || (ownedSession == nil && MediaConnections.http3)
         safe.setValue(nil, forHTTPHeaderField: "Cookie"); safe.setValue(nil, forHTTPHeaderField: "Authorization")
         safe.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
         completionHandler(safe)
@@ -407,7 +494,7 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
             let block = bytes
             let offset = range.lowerBound + emitted
             bytes = Data()
-            // Apply backpressure to this private serial delegate queue until the block is stored.
+            // Apply backpressure to the serial delegate queue until the block is stored.
             let consumed = DispatchSemaphore(value: 0)
             Task {
                 defer { consumed.signal() }
@@ -419,12 +506,18 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
             emitted += blockLength
         }
     }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        networkProtocol = metrics.transactionMetrics.last?.networkProtocolName
+        reusedConnection = metrics.transactionMetrics.last?.isReusedConnection
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         let completion = continuation
         continuation = nil
         let wasCancelled = cancelled
         let timedOut = idleTimeout
+        let completedAt = lastDataAt
         self.task = nil
         idleTimer?.cancel()
         idleTimer = nil
@@ -442,9 +535,11 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         }
         else if total > 0, received == expected {
             completion?.resume(returning: MediaRangeReply(data: bytes, total: total, representationDigests: representationDigests,
-                startedAt: startedAt, firstByteAt: firstByteAt, completedAt: ProcessInfo.processInfo.systemUptime))
+                startedAt: startedAt, firstByteAt: firstByteAt, completedAt: completedAt,
+                networkProtocol: networkProtocol, reusedConnection: reusedConnection))
         }
         else { completion?.resume(throwing: MediaError.invalidMedia) }
-        session.finishTasksAndInvalidate(); self.session = nil
+        ownedSession?.finishTasksAndInvalidate()
+        ownedSession = nil
     }
 }

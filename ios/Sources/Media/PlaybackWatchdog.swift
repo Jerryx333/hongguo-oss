@@ -4,11 +4,21 @@ import Foundation
 struct PlaybackWatchdog {
     enum Action: Equatable { case backup, refresh }
     private(set) var waitingSince: TimeInterval?
+    private var healthySince: TimeInterval?
     private var position: Double = 0
     private(set) var attempts = 0
     private(set) var exhausted = false
 
-    mutating func sample(waiting: Bool, position: Double, now: TimeInterval) -> Action? {
+    mutating func sample(waiting: Bool, position: Double, now: TimeInterval, playing: Bool = false) -> Action? {
+        if playing, !waiting {
+            if healthySince == nil { healthySince = now }
+            if let since = healthySince, now - since >= 60 {
+                attempts = 0
+                exhausted = false
+            }
+        } else {
+            healthySince = nil
+        }
         guard waiting else { waitingSince = nil; return nil }
         if waitingSince == nil || abs(self.position - position) > 0.1 {
             waitingSince = now
@@ -20,6 +30,7 @@ struct PlaybackWatchdog {
 
     mutating func nextRecovery() -> Action? {
         waitingSince = nil
+        healthySince = nil
         guard attempts < 3 else { exhausted = true; return nil }
         attempts += 1
         return attempts == 1 ? .backup : .refresh

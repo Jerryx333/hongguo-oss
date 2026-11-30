@@ -179,10 +179,14 @@ private final class PlaybackRun: @unchecked Sendable {
         defer { playback?.close(); try? FileManager.default.removeItem(at: cacheRoot) }
         do {
             guard CommandLine.arguments.contains("--live"), CommandLine.arguments.count >= 3 else { return }
-            if CommandLine.arguments.contains("--prefer-hd") {
+            let preferHD = CommandLine.arguments.contains("--prefer-hd")
+            let useHTTP3 = CommandLine.arguments.contains("--http3")
+            let transportOnly = CommandLine.arguments.contains("--transport-only")
+            if preferHD || useHTTP3 {
                 let defaults = UserDefaults.standard
                 var arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
-                arguments[VideoTrack.prefersHDKey] = true
+                if preferHD { arguments[VideoTrack.prefersHDKey] = true }
+                if useHTTP3 { arguments["playback.tryHTTP3"] = true }
                 defaults.removeVolatileDomain(forName: UserDefaults.argumentDomain)
                 defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
             }
@@ -205,7 +209,17 @@ private final class PlaybackRun: @unchecked Sendable {
             defer { timings.report(count: routeCount) }
             print("episode=\(requested) definition=\(track.definition)")
             let source = try await ProgressiveSource.open(track: track, episodeID: requested,
-                cache: ProgressiveCache(root: cacheRoot), routeTiming: { timings.record($0, $1) })
+                cache: ProgressiveCache(root: cacheRoot), prefetch: transportOnly, routeTiming: { timings.record($0, $1) })
+            if let startup = await source.startupTiming {
+                let firstByte = startup.firstByte.map { String(format: "%.1f", $0 * 1_000) } ?? "-"
+                let reused = startup.reusedConnection.map { String($0) } ?? "-"
+                print("http3_hint=\(useHTTP3) protocol=\(startup.networkProtocol ?? "-") reused_connection=\(reused) selected_first_byte_ms=\(firstByte)")
+            }
+            if transportOnly {
+                await source.close()
+                print("PASS live progressive transport")
+                return
+            }
             playback = try await ProgressivePlayback.make(source: source)
             guard let playback else { throw MediaError.unavailable }
             let initial = await source.metrics()

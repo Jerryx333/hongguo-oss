@@ -517,6 +517,21 @@ actor DramaAPI {
         }
     }
 
+    private var connectionWarmAt: TimeInterval?
+    func warmConnections() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let connectionWarmAt, now - connectionWarmAt < 30 { return }
+        connectionWarmAt = now
+        for host in [Self.playbackHost, "api5-normal-sinfonlinea.fqnovel.com", "hongguoduanju.com"] {
+            guard let origin = URL(string: "https://\(host)/") else { continue }
+            var request = URLRequest(url: origin, timeoutInterval: 3)
+            request.httpMethod = "HEAD"
+            let task = session.dataTask(with: request) { _, _, _ in }
+            task.priority = URLSessionTask.lowPriority
+            task.resume()
+        }
+    }
+
     static let playbackHost = "api5-normal-sinfonlineb.fqnovel.com", playbackRetryHost = "api5-normal-hl.fqnovel.com"
     private static let tabVideoPath = "/reading/bookapi/video_tab/multi_video_model/v1/", postVideoPath = "/novel/player/multi_video_model/v1/"
 

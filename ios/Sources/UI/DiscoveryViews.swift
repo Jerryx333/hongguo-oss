@@ -4,9 +4,9 @@ struct HomeView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
     @ObservedObject private var account = AccountService.shared
-    @StateObject private var loader = CatalogLoader()
+    @ObservedObject var loader: CatalogLoader
+    let home: HomeFeedStore
     @State private var feed = "guess"
-    @State private var guessPager: GuessPager?
     // 推荐 is the default channel and sits at the far right; the row opens scrolled to it.
     private let feeds = [("recommend", "热度精选"), ("latest", "最新短剧"), ("comic", "漫剧榜单"), ("guess", "推荐")]
     private var gridDramas: [Drama] {
@@ -17,7 +17,7 @@ struct HomeView: View {
     var body: some View {
         Group {
             if model.appearance == .immersive {
-                ImmersiveFeed(loader: loader, feed: $feed, feeds: [("recommend", "热度"), ("latest", "最新"), ("comic", "漫剧"), ("guess", "推荐")],
+                ImmersiveFeed(loader: loader, preview: home.preview, feed: $feed, feeds: [("recommend", "热度"), ("latest", "最新"), ("comic", "漫剧"), ("guess", "推荐")],
                               load: { load(reset: $0) }).toolbar(.hidden, for: .navigationBar)
             } else {
                 classicHome.appBackground(model.appearance).tabRoot(model.appearance)
@@ -25,7 +25,7 @@ struct HomeView: View {
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
-        .task { if loader.dramas.isEmpty { load(reset: true) } }
+        .task { if loader.dramas.isEmpty && !loader.isLoading { load(reset: true) } }
         .onChange(of: feed) { _, _ in load(reset: true) }
         // Login, logout or switching account changes whose feed 猜你喜欢 shows.
         .onChange(of: account.guessOwner) { _, _ in if feed == "guess" { load(reset: true) } }
@@ -107,27 +107,77 @@ struct HomeView: View {
     }
 
     private func load(reset: Bool = false) {
-        let selected = feed
-        guard selected == "guess" else { loader.load(reset: reset) { try await DramaAPI.shared.home(feed: selected, offset: $0) }; return }
-        // Signed in: the account's own feed; otherwise the anonymous one. A changed owner restarts the round.
+        home.load(feed: feed, reset: reset)
+    }
+}
+
+@MainActor
+final class HomeFeedStore {
+    let loader = CatalogLoader()
+    let preview = FeedPreview()
+    private var guessPager: GuessPager?
+    private var startupPriming = false
+
+    func start() {
+        Self.warmConnections()
+        startupPriming = true
+        load(feed: "guess", reset: true, prime: true)
+    }
+
+    func background() {
+        startupPriming = false
+        preview.stop()
+    }
+
+    static func warmConnections() {
+        MediaConnections.warmRecent()
+        AccountService.shared.warmGuessConnection()
+        Task { await DramaAPI.shared.warmConnections() }
+    }
+
+    func load(feed: String, reset: Bool, prime: Bool = false) {
+        let account = AccountService.shared
+        if reset {
+            if !prime { startupPriming = false }
+            preview.stop()
+        }
+        guard feed == "guess" else {
+            loader.load(reset: reset) { try await DramaAPI.shared.home(feed: feed, offset: $0) }
+            return
+        }
         let owner = account.guessOwner
         let restart = reset || guessPager == nil || guessPager?.owner != owner
-        if restart { guessPager = GuessPager(owner: owner, previous: guessPager, history: .shared, historyKey: account.guessHistoryKey) { cursor in try await AccountService.shared.guessBatch(owner: owner, cursor: cursor) } }
+        if restart {
+            guessPager = GuessPager(owner: owner, previous: guessPager, history: .shared, historyKey: account.guessHistoryKey) { cursor in
+                try await AccountService.shared.guessBatch(owner: owner, cursor: cursor)
+            }
+        }
         guard let pager = guessPager else { return }
-        loader.load(reset: restart) { _ in try await pager.next() }
+        loader.load(reset: restart) { [weak self] _ in
+            let page = try await pager.next()
+            try Task.checkCancellation()
+            if prime, let self, self.startupPriming {
+                self.startupPriming = false
+                self.preview.prime(page.dramas)
+            }
+            return page
+        }
     }
 }
 
 /// 沉浸暗场首页：一屏一部，上下滑动切换（对齐 Android ImmersiveHome）。
 private struct ImmersiveFeed: View {
     @ObservedObject var loader: CatalogLoader
+    @ObservedObject var preview: FeedPreview
     @Binding var feed: String
     let feeds: [(String, String)]
     let load: (Bool) -> Void
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
     @State private var current: String?
-    @StateObject private var preview = FeedPreview()
+    @State private var fingerDown = false
+    @State private var swipeOrigin: String?
+    @State private var releasedAt: TimeInterval?
     @State private var visible = false
     @Environment(\.scenePhase) private var scenePhase
 
@@ -149,6 +199,17 @@ private struct ImmersiveFeed: View {
                                     .id(drama.id)
                             }
                         }.scrollTargetLayout()
+                        .background(FeedPanObserver { state in
+                            if state == .began {
+                                fingerDown = true
+                                swipeOrigin = preview.dramaID
+                                releasedAt = nil
+                            } else {
+                                fingerDown = false
+                                releasedAt = state == .ended ? SwipeTiming.now : nil
+                                syncPreview()
+                            }
+                        })
                     }
                     .scrollTargetBehavior(.paging)
                     .scrollIndicators(.hidden)
@@ -171,20 +232,39 @@ private struct ImmersiveFeed: View {
             }
         }
         #endif
+        .overlay(alignment: .topLeading) { SwipeTimingOverlay().padding(.leading, 8).padding(.top, 48) }
         .onChange(of: current) { _, _ in prefetch(); syncPreview() }
         .onChange(of: loader.dramas.count) { _, _ in syncPreview() }
-        .onChange(of: loader.dramas.first?.id) { _, _ in current = loader.dramas.first?.id; syncPreview() }
-        // Only the visible, foreground feed plays: pushing a page, switching tab, opening the full player or
-        // backgrounding releases the preview, and coming back starts the current page again.
-        .onAppear { visible = true; model.feedOnScreen = true; syncPreview() }
-        .onDisappear { visible = false; model.feedOnScreen = false; model.refreshSystemAppearance(); preview.stop() }
+        .onChange(of: loader.dramas.first?.id) { _, _ in
+            releasedAt = nil
+            fingerDown = false
+            swipeOrigin = nil
+            current = loader.dramas.first?.id; syncPreview()
+        }
+        // Short interruptions keep the active entry. Backgrounding releases the preview window.
+        .onAppear {
+            visible = true; model.feedOnScreen = true
+            HomeFeedStore.warmConnections()
+            syncPreview()
+        }
+        .onDisappear {
+            visible = false; model.feedOnScreen = false; model.refreshSystemAppearance()
+            if scenePhase != .background { preview.suspend(releaseNeighbors: true) }
+        }
         .onChange(of: model.playback == nil) { _, _ in syncPreview() }
         .onChange(of: scenePhase) { _, _ in syncPreview() }
     }
 
     private func syncPreview() {
-        guard visible, scenePhase == .active, model.playback == nil, loader.dramas.indices.contains(index) else { preview.stop(); return }
-        preview.show(loader.dramas, at: index)
+        if scenePhase == .background { preview.stop(); return }
+        if model.playback != nil { preview.suspend(releaseNeighbors: true); return }
+        if scenePhase == .inactive { preview.suspend(); return }
+        guard visible, !fingerDown, loader.dramas.indices.contains(index) else { return }
+        preview.resume()
+        let destination = loader.dramas[index].id
+        let release = destination != swipeOrigin ? releasedAt.flatMap { SwipeTiming.now - $0 < 2 ? $0 : nil } : nil
+        if destination != swipeOrigin { releasedAt = nil }
+        preview.show(loader.dramas, at: index, releasedAt: release)
     }
 
     private var index: Int { current.flatMap { id in loader.dramas.firstIndex { $0.id == id } } ?? 0 }
@@ -262,7 +342,7 @@ private struct ImmersivePage: View {
                 }.opacity(active && preview.rendered ? 0 : 1)
             }.clipped()
             if active, let player = preview.player {
-                PlayerLayerView(player: player) { preview.markRendered(player) }
+                PlayerLayerView(player: player) { preview.markRendered(player, at: $0) }
                     .id(ObjectIdentifier(player)).opacity(preview.rendered ? 1 : 0)
             }
             if active && preview.player != nil {

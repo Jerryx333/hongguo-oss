@@ -4,10 +4,15 @@ import SwiftUI
 struct HongguoApp: App {
     /// Supplies the orientation lock used by 全屏观看.
     @UIApplicationDelegateAdaptor(HongguoAppDelegate.self) private var appDelegate
-    @StateObject private var model = AppModel()
+    @StateObject private var model: AppModel
     @StateObject private var library = LibraryStore.shared
     /// The default cache is small; covers are preloaded into it, and are about 50 KB each.
-    init() { URLCache.shared = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 200 * 1024 * 1024) }
+    init() {
+        URLCache.shared = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 200 * 1024 * 1024)
+        let appModel = AppModel()
+        _model = StateObject(wrappedValue: appModel)
+        appModel.home.start()
+    }
     var body: some Scene { WindowGroup { RootView().environmentObject(model).environmentObject(library) } }
 }
 
@@ -31,7 +36,8 @@ struct RootView: View {
         .onChange(of: systemScheme) { _, _ in model.refreshSystemAppearance() }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { library.flush() }
-            else { model.startAppearanceTracking(); AccountService.shared.resumePendingUploads() }
+            if phase == .background { model.home.background() }
+            if phase == .active { model.startAppearanceTracking(); AccountService.shared.resumePendingUploads() }
         }
         .task { if AccountService.shared.hasCredentials { await AccountService.shared.verify() } }
     }
@@ -40,7 +46,7 @@ struct RootView: View {
     private var tabs: some View {
         let immersive = model.appearance == .immersive
         return TabView(selection: $model.tab) {
-            stack { HomeView() }.tabItem { Label("首页", systemImage: "house") }.tag(0)
+            stack { HomeView(loader: model.home.loader, home: model.home) }.tabItem { Label("首页", systemImage: "house") }.tag(0)
             stack { DiscoverView() }.tabItem { Label(immersive ? "剧场" : "发现", systemImage: "safari") }.tag(1)
             stack { LibraryView() }.tabItem { Label(immersive ? "追剧" : "片单", systemImage: "rectangle.stack") }.tag(2)
             stack { MyView() }.tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(3)

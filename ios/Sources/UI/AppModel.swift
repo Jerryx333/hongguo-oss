@@ -89,6 +89,7 @@ final class AppModel: ObservableObject {
     @Published var openError: String?
     private var openTask: Task<Void, Never>?
     let library = LibraryStore.shared
+    let home = HomeFeedStore()
     var currentMode: AppearanceMode { appearanceMode ?? (theme.defaultDark ? .dark : .light) }
     private var modeDark: Bool {
         switch currentMode { case .system: return systemDark; case .light: return false; case .dark: return true }

@@ -97,6 +97,7 @@ struct PlayerScreen: View {
                     chrome { bottomBar(compact: geometry.size.height < 420) }
                 }.padding(.horizontal, 20).padding(.top, 6).padding(.bottom, landscape ? 0 : 12).zIndex(2).allowsHitTesting(!sliding)
             }.foregroundStyle(.white)
+            .overlay(alignment: .topLeading) { SwipeTimingOverlay().padding(.leading, 16).padding(.top, 48) }
             .animation(.easeOut(duration: 0.18), value: chromeHidden)
         }
         // The picture sits behind everything at the full screen size, under the home indicator and the camera
@@ -304,7 +305,11 @@ struct PlayerScreen: View {
         let projected = translation + velocity * 0.18
         let direction = projected <= -pageHeight * 0.3 ? 1 : (projected >= pageHeight * 0.3 ? -1 : 0)
         let target = session.index + direction
-        if direction != 0, session.detail.episodes.indices.contains(target) { commitSlide(to: target); return }
+        if direction != 0, session.detail.episodes.indices.contains(target) {
+            session.markSwitch(to: target)
+            commitSlide(to: target)
+            return
+        }
         withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { dragOffset = 0 }
         if scenePhase == .active { session.releaseGesture() }
         if direction == 1 { session.next() } else if direction == -1 { session.previous() }
@@ -321,6 +326,7 @@ struct PlayerScreen: View {
     private func slide(to target: Int) {
         guard !sliding, !dragging, target != session.index, session.detail.episodes.indices.contains(target) else { return }
         // Full screen has no pages to slide, and the small window may be running with the app in the background.
+        session.markSwitch(to: target)
         if landscape || surface.pipActive { session.load(index: target, startAt: 0); return }
         session.holdForGesture()
         commitSlide(to: target)

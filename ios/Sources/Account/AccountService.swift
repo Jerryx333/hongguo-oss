@@ -303,6 +303,20 @@ final class AccountService: ObservableObject {
     var guessOwner: UUID? { authenticated && credentials != nil ? generation : nil }
     var guessHistoryKey: String { authenticated && !profileID.isEmpty ? "account:" + profileID : "anonymous" }
 
+    private var guessConnectionWarmAt: TimeInterval?
+    func warmGuessConnection() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let guessConnectionWarmAt, now - guessConnectionWarmAt < 30 { return }
+        guard let host = GuessFeed.hosts.first, let origin = URL(string: "https://\(host)/") else { return }
+        guessConnectionWarmAt = now
+        var request = URLRequest(url: origin, timeoutInterval: 3)
+        request.httpMethod = "HEAD"
+        request.httpShouldHandleCookies = false
+        let task = session.dataTask(with: request) { _, _, _ in }
+        task.priority = URLSessionTask.lowPriority
+        task.resume()
+    }
+
     /// One 猜你喜欢 batch. A non-nil owner carries that account's login cookie only while the same login session
     /// is still active, so an old round's pagination never mixes into a new account.
     func guessBatch(owner: UUID?, cursor: GuessCursor) async throws -> GuessBatch {

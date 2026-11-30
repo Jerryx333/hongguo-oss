@@ -34,10 +34,11 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
         observations = [view.playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
             guard layer.isReadyForDisplay else { return }
             let readyPlayer = layer.player
+            let readyAt = SwipeTiming.now
             Task { @MainActor in
                 guard let self, let session = self.session, let readyPlayer, session.player === readyPlayer,
                       self.view.playerLayer.isReadyForDisplay else { return }
-                session.firstFrame(ticket: session.playID)
+                session.firstFrame(ticket: session.playID, at: readyAt)
             }
         }]
         guard pip == nil, pipSupported, let controller = AVPictureInPictureController(playerLayer: view.playerLayer) else { return }
@@ -93,18 +94,32 @@ final class PlayerLayerHost: UIView {
 /// A layer of its own per player, for the home feed's previews.
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
-    let onFirstFrame: () -> Void
+    let onFirstFrame: (TimeInterval) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(onFirstFrame) }
     func makeUIView(context: Context) -> UIView {
         let view = PlayerLayerHost()
         view.playerLayer.videoGravity = .resizeAspect
         view.playerLayer.player = player
-        context.coordinator.observation = view.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak coordinator = context.coordinator] layer, _ in if layer.isReadyForDisplay { DispatchQueue.main.async { coordinator?.ready() } } }
+        context.coordinator.observation = view.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak coordinator = context.coordinator] layer, _ in
+            guard layer.isReadyForDisplay else { return }
+            let time = SwipeTiming.now
+            DispatchQueue.main.async { coordinator?.ready(at: time) }
+        }
         return view
     }
     func updateUIView(_ uiView: UIView, context: Context) { (uiView as? PlayerLayerHost)?.playerLayer.player = player }
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) { coordinator.observation = nil; (uiView as? PlayerLayerHost)?.playerLayer.player = nil }
-    final class Coordinator { var observation: NSKeyValueObservation?; private var sent = false; let callback: () -> Void; init(_ callback: @escaping () -> Void) { self.callback = callback }; func ready() { guard !sent else { return }; sent = true; callback() } }
+    final class Coordinator {
+        var observation: NSKeyValueObservation?
+        private var sent = false
+        let callback: (TimeInterval) -> Void
+        init(_ callback: @escaping (TimeInterval) -> Void) { self.callback = callback }
+        func ready(at time: TimeInterval) {
+            guard !sent else { return }
+            sent = true
+            callback(time)
+        }
+    }
 }
 
 struct PlayerSurfaceView: UIViewRepresentable {
