@@ -23,7 +23,7 @@ actor ProgressiveSource {
     private var fullyStoredAt: TimeInterval?
     private let fetch: Fetch
     private let cache: ProgressiveCache
-    private let progress: @Sendable (String, Double) -> Void
+    private var progress: @Sendable (String, Double) -> Void
     private var cacheKey: String?
     private var plan: MP4Processor.StreamPlan?
     private var memory: [Int: Data] = [:]
@@ -31,6 +31,7 @@ actor ProgressiveSource {
     private var pending: [Int: Pending] = [:]
     private var available: Set<Int> = []
     private var readAheadAllowed = true
+    private var prefetchBlocksRemaining: Int?
     private var sampleMemory: [Int: Data] = [:]
     private var sampleOrder: [Int] = []
     private var paused = false
@@ -44,6 +45,9 @@ actor ProgressiveSource {
     }
     static func open(track: VideoTrack, episodeID: String, cache: ProgressiveCache = .shared,
                      fetch: Fetch? = nil, configuration: URLSessionConfiguration? = nil,
+                     prefetch: Bool = false,
+                     bootstrapTiming: @escaping @Sendable (TimeInterval) -> Void = { _ in },
+                     indexTiming: @escaping @Sendable (TimeInterval) -> Void = { _ in },
                      routeTiming: @escaping @Sendable (Int, TimeInterval?) -> Void = { _, _ in },
                      progress: @Sendable @escaping (String, Double) -> Void = { _, _ in }) async throws -> ProgressiveSource {
         guard !episodeID.isEmpty, episodeID.count <= 64, MediaRangeHTTP.allowed(track.url) else { throw MediaError.unavailable }
@@ -52,18 +56,26 @@ actor ProgressiveSource {
         let source = ProgressiveSource(cache: cache, ranges: fetch == nil ? ranges : nil, fetch: provider, progress: progress)
         return try await withTaskCancellationHandler(operation: {
             do {
-                try await source.initialize(track: track, episodeID: episodeID, routeTiming: routeTiming)
+                try await source.initialize(track: track, episodeID: episodeID, prefetch: prefetch, bootstrapTiming: bootstrapTiming, indexTiming: indexTiming, routeTiming: routeTiming)
                 try Task.checkCancellation()
                 return source
             } catch { await source.close(); throw error }
         }, onCancel: { Task { await source.close() } })
     }
-    private func initialize(track: VideoTrack, episodeID: String, routeTiming: @escaping @Sendable (Int, TimeInterval?) -> Void) async throws {
+    private func initialize(track: VideoTrack, episodeID: String, prefetch: Bool, bootstrapTiming: @escaping @Sendable (TimeInterval) -> Void,
+                            indexTiming: @escaping @Sendable (TimeInterval) -> Void,
+                            routeTiming: @escaping @Sendable (Int, TimeInterval?) -> Void) async throws {
+        readAheadAllowed = !prefetch
+        prefetchBlocksRemaining = prefetch ? 7 : nil
         progress("正在读取视频索引", 0)
         let initial = 0..<ProgressiveCache.blockSize
+        let bootstrapStarted = ProcessInfo.processInfo.systemUptime
         let first: MediaRangeReply
-        if let ranges { first = try await ranges.bootstrap(initial, timing: routeTiming) }
+        if let ranges { first = try await ranges.bootstrap(initial, bounded: prefetch, timing: routeTiming) }
         else { first = try await fetch(initial) }
+        bootstrapTiming(ProcessInfo.processInfo.systemUptime - bootstrapStarted)
+        let indexStarted = ProcessInfo.processInfo.systemUptime
+        if prefetch { await ranges?.cancelProbes() }
         try Task.checkCancellation()
         guard first.total >= 16, first.total <= MP4Processor.maximumBytes,
               first.data.count == min(first.total, ProgressiveCache.blockSize) else { throw MediaError.invalidMedia }
@@ -107,8 +119,20 @@ actor ProgressiveSource {
             let plain = try HGCrypto.aesCTR(cipher, key: key, iv: probe.iv)
             try MP4Processor.validateStreamProbe(plain, plan: descriptor)
         }
+        indexTiming(ProcessInfo.processInfo.systemUptime - indexStarted)
+        if prefetch {
+            for index in 1..<min(4, blockCount) { _ = try await block(index) }
+        }
         report()
     }
+
+    func activate(readAhead: Bool, progress: @escaping @Sendable (String, Double) -> Void) async {
+        prefetchBlocksRemaining = nil
+        self.progress = progress
+        report()
+        await setReadAheadAllowed(readAhead)
+    }
+
     func metrics() -> Metrics {
         let bytes = available.reduce(0) { $0 + min(ProgressiveCache.blockSize, length - $1 * ProgressiveCache.blockSize) }
         return Metrics(length: length, networkBytes: networkBytes, availableBytes: bytes)
@@ -195,12 +219,19 @@ actor ProgressiveSource {
                     return cached
                 }
                 try Task.checkCancellation()
-                if ranges != nil, plan != nil {
+                if ranges != nil, plan != nil, prefetchBlocksRemaining == nil {
                     let data = try await streamedBlock(index)
                     pending.removeValue(forKey: index)
                     return data
                 }
-                let reply = try await fetch(start..<end)
+                let reply: MediaRangeReply
+                if let remaining = prefetchBlocksRemaining, let ranges {
+                    guard remaining > 0 else { throw MediaError.unavailable }
+                    prefetchBlocksRemaining = remaining - 1
+                    reply = try await ranges.read(start..<end, attempts: 1)
+                } else {
+                    reply = try await fetch(start..<end)
+                }
                 guard reply.total == length, reply.data.count == end - start else { throw MediaError.invalidMedia }
                 try await completed(reply.data, block: index, identifier: identifier, downloaded: true)
                 return reply.data

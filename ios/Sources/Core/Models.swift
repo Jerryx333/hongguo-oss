@@ -50,11 +50,24 @@ struct VideoTrack: Sendable {
     let encrypted: Bool
     let definition: String
     var backupURLs: [URL] = []
+    var expiresAt: Date? = nil
     /// Only website tracks need to distinguish a full episode from a preview.
     var expectedDuration: WebEpisodeDuration? = nil
 }
 
 extension VideoTrack {
+    func prefetchDeadline(now: Date = Date()) -> Date {
+        let urlExpirations = ([url] + backupURLs).flatMap { url in
+            (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []).compactMap { item -> Date? in
+                guard ["expires", "expire", "x-expires"].contains(item.name.lowercased()),
+                      let value = item.value.flatMap(Double.init), value.isFinite, value >= 1_000_000_000 else { return nil }
+                return Date(timeIntervalSince1970: value)
+            }
+        }
+        return ([now.addingTimeInterval(90)] + urlExpirations.map { $0.addingTimeInterval(-5) }
+                + [expiresAt?.addingTimeInterval(-5)].compactMap { $0 }).min() ?? now
+    }
+
     static func allowsMediaURL(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
               let host = url.host?.lowercased(), url.port == nil || url.port == 443 else { return false }

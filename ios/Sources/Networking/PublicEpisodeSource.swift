@@ -68,11 +68,13 @@ enum PublicEpisodeSource {
               ProtocolJSON.text(ProtocolJSON.dictionary(json["base_resp"])["StatusCode"] ?? json["code"]) == "0",
               let rawURL = json["main_url"] as? String, let url = URL(string: rawURL),
               VideoTrack.allowsMediaURL(url) else { throw Failure.invalidResponse }
+        var expiresAt: Date?
         if let value = json["url_expire"] {
             guard let expiry = Double(ProtocolJSON.text(value)), expiry.isFinite,
                   expiry > now.timeIntervalSince1970 + 5 else { throw Failure.invalidResponse }
+            expiresAt = Date(timeIntervalSince1970: expiry)
         }
-        return VideoTrack(url: url, spadeA: "", encrypted: false, definition: info.definition, expectedDuration: info.duration)
+        return VideoTrack(url: url, spadeA: "", encrypted: false, definition: info.definition, expiresAt: expiresAt, expectedDuration: info.duration)
     }
 
     private static func load(_ input: URLRequest, session: URLSession, limit: Int) async throws -> Data {

@@ -32,9 +32,9 @@ actor MediaRangeSession {
         case finished(Int, Result<MediaRangeReply, Error>)
     }
 
-    func bootstrap(_ range: Range<Int>, timing: @escaping @Sendable (Int, TimeInterval?) -> Void) async throws -> MediaRangeReply {
+    func bootstrap(_ range: Range<Int>, bounded: Bool = false, timing: @escaping @Sendable (Int, TimeInterval?) -> Void) async throws -> MediaRangeReply {
         if urls.count == 1 {
-            let reply = try await read(range)
+            let reply = try await read(range, attempts: bounded ? 1 : 5)
             timing(0, reply.firstByteAt - reply.startedAt)
             return reply
         }
@@ -80,6 +80,7 @@ actor MediaRangeSession {
         try Task.checkCancellation()
         if case .failure(MediaError.unavailable)? = results[0] { throw MediaError.unavailable }
         // The established retry policy also covers a transient failure of every probe.
+        guard !bounded else { throw MediaError.transport }
         return try await read(range)
     }
 

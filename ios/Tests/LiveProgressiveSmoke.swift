@@ -15,6 +15,12 @@ private final class RouteTimings: @unchecked Sendable {
         lock.unlock()
     }
 
+    func elapsed(_ route: Int) -> TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        return seconds[route, default: 0]
+    }
+
     func report(count: Int) {
         lock.lock()
         defer { lock.unlock() }
@@ -49,6 +55,11 @@ private final class RouteTimings: @unchecked Sendable {
             let page = try await api.home(feed: "hot", offset: 0)
             guard let drama = page.dramas.first else { throw MediaError.unavailable }
             let detail = try await api.detail(drama: drama)
+            if CommandLine.arguments.contains("--switches") {
+                stage = "episode-switches"
+                try await measureSwitches(detail: detail, api: api, cacheRoot: cacheRoot)
+                return
+            }
             guard let episode = detail.episodes.first else { throw MediaError.unavailable }
             let requested = CommandLine.arguments.first(where: { $0.hasPrefix("--episode=") })?.dropFirst("--episode=".count).description ?? episode.id
             let seriesID = detail.episodes.contains(where: { $0.id == requested }) ? detail.drama.id : nil
@@ -122,5 +133,65 @@ private final class RouteTimings: @unchecked Sendable {
             print("FAIL progressive: stage=\(stage) kind=\(String(reflecting: type(of: error)))")
             exit(1)
         }
+    }
+    private static func measureSwitches(detail: DramaDetail, api: DramaAPI, cacheRoot: URL) async throws {
+        guard detail.episodes.count >= 4 else { throw MediaError.unavailable }
+        for warmed in [false, true] {
+            let cache = ProgressiveCache(root: cacheRoot.appendingPathComponent(warmed ? "warm" : "cold"))
+            // Establish the same starting episode in both passes before timing three subsequent selections.
+            for (index, episode) in detail.episodes.prefix(4).enumerated() {
+                let usePrefetch = warmed && index > 0
+                let clock = ContinuousClock()
+                let addressStart = clock.now
+                let track = try await api.track(episodeID: episode.id, seriesID: detail.drama.id)
+                let addressTime = addressStart.duration(to: clock.now)
+                let deadline = track.prefetchDeadline()
+                let timing = RouteTimings()
+                let openStart = clock.now
+                let source = try await ProgressiveSource.open(track: track, episodeID: episode.id, cache: cache,
+                    prefetch: usePrefetch, bootstrapTiming: { timing.record(0, $0) }, indexTiming: { timing.record(1, $0) })
+                let openTime = openStart.duration(to: clock.now)
+                let prepared = await source.metrics()
+                let switchStart = usePrefetch ? clock.now : addressStart
+                do {
+                    guard !usePrefetch || deadline > Date() else { throw MediaError.unavailable }
+                    let playback = await ProgressivePlayback.make(source: source)
+                    defer { playback.close() }
+                    if usePrefetch { await source.activate(readAhead: true, progress: { _, _ in }) }
+                    let frameStart = clock.now
+                    let tracks = try await playback.asset.loadTracks(withMediaType: .video)
+                    guard let video = tracks.first else { throw MediaError.invalidMedia }
+                    let reader = try AVAssetReader(asset: playback.asset)
+                    let output = AVAssetReaderTrackOutput(track: video, outputSettings: [
+                        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+                    ])
+                    reader.add(output)
+                    guard reader.startReading(), let first = output.copyNextSampleBuffer(),
+                          CMSampleBufferGetImageBuffer(first) != nil else { throw MediaError.invalidMedia }
+                    let frame = clock.now
+                    reader.cancelReading()
+                    if index > 0 {
+                        let route = timing.elapsed(0) * 1_000
+                        let indexTime = timing.elapsed(1) * 1_000
+                        let prefix = max(0, milliseconds(openTime) - route - indexTime)
+                        print(String(format: "mode=%@ switch=%d track_ms=%.1f route_ms=%.1f index_ms=%.1f first_frame_ms=%.1f total_ms=%.1f prefetch_track_ms=%.1f prefetch_route_ms=%.1f prefetch_index_ms=%.1f prefetch_prefix_ms=%.1f prefetch_bytes=%d",
+                            warmed ? "warm" : "cold", index, warmed ? 0 : milliseconds(addressTime), warmed ? 0 : route,
+                            warmed ? 0 : indexTime, milliseconds(frameStart.duration(to: frame)),
+                            milliseconds(switchStart.duration(to: frame)), warmed ? milliseconds(addressTime) : 0,
+                            warmed ? route : 0, warmed ? indexTime : 0, warmed ? prefix : 0, warmed ? prepared.networkBytes : 0))
+                    }
+                } catch {
+                    await source.close()
+                    throw error
+                }
+                await source.close()
+            }
+        }
+        print("PASS live episode switches")
+    }
+
+    private static func milliseconds(_ duration: Duration) -> Double {
+        let value = duration.components
+        return Double(value.seconds) * 1_000 + Double(value.attoseconds) / 1e15
     }
 }
