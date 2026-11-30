@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-struct SwipeTiming: Codable, Identifiable {
+struct SwipeTiming: Codable, Identifiable, Sendable {
     var id = UUID()
     var date = Date()
     var kind: String
@@ -36,24 +36,44 @@ final class SwipeTimingStore: ObservableObject {
     static let shared = SwipeTimingStore()
     static let overlayKey = "playback.swipeTimingOverlay"
     private static let key = "playback.swipeTimings.v1"
+    private let saveQueue = DispatchQueue(label: "playback.swipeTimingStorage", qos: .utility)
+    private var dirty = false
     @Published private(set) var entries: [SwipeTiming]
 
     private init() {
         entries = UserDefaults.standard.data(forKey: Self.key)
-            .flatMap { try? JSONDecoder().decode([SwipeTiming].self, from: $0) } ?? []
+            .flatMap { try? JSONDecoder().decode([SwipeTiming].self, from: $0) }?
+            .filter { $0.frameMS != nil || $0.playingMS != nil } ?? []
     }
 
-    func record(_ entry: SwipeTiming, insert: Bool = false) {
-        if let index = entries.firstIndex(where: { $0.id == entry.id }) { entries[index] = entry }
-        else if insert { entries = Array(([entry] + entries).prefix(100)) }
-        else { return }
-        save()
+    func record(_ entry: SwipeTiming) {
+        if let index = entries.firstIndex(where: { $0.id == entry.id }) {
+            entries[index] = entry
+        } else {
+            let index = entries.firstIndex { $0.date <= entry.date } ?? entries.endIndex
+            guard index < 100 else { return }
+            entries.insert(entry, at: index)
+            if entries.count > 100 { entries.removeLast() }
+        }
+        dirty = true
     }
 
-    func clear() { entries.removeAll(); save() }
+    func clear() {
+        entries.removeAll()
+        dirty = true
+        flush()
+    }
 
-    private func save() {
-        UserDefaults.standard.set(try? JSONEncoder().encode(entries), forKey: Self.key)
+    func flush() {
+        guard dirty else { return }
+        dirty = false
+        let snapshot = entries
+        let key = Self.key
+        saveQueue.async {
+            if let encoded = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(encoded, forKey: key)
+            }
+        }
     }
 }
 
@@ -65,7 +85,6 @@ final class SwipeMeasurement {
     init(kind: String, started: TimeInterval = SwipeTiming.now) {
         self.started = started
         entry = SwipeTiming(kind: kind)
-        SwipeTimingStore.shared.record(entry, insert: true)
     }
 
     func prepared(mode: String, quality: String, detail: TimeInterval? = nil, address: TimeInterval? = nil,
@@ -82,19 +101,25 @@ final class SwipeMeasurement {
             entry.networkProtocol = media.networkProtocol
             entry.reusedConnection = media.reusedConnection
         }
-        SwipeTimingStore.shared.record(entry)
     }
 
     func frame(at time: TimeInterval = SwipeTiming.now) {
         guard entry.frameMS == nil else { return }
         entry.frameMS = SwipeTiming.ms(time - started)
-        SwipeTimingStore.shared.record(entry)
+        publish()
     }
 
     func playing(at time: TimeInterval = SwipeTiming.now) {
         guard entry.playingMS == nil else { return }
         entry.playingMS = SwipeTiming.ms(time - started)
-        SwipeTimingStore.shared.record(entry)
+        publish()
+    }
+
+    private func publish() {
+        let store = SwipeTimingStore.shared
+        store.record(entry)
+        // AVPlayer may report playing before its layer displays the first frame.
+        if entry.frameMS != nil, entry.playingMS != nil { store.flush() }
     }
 }
 

@@ -11,7 +11,7 @@ struct HongguoApp: App {
         URLCache.shared = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 200 * 1024 * 1024)
         let appModel = AppModel()
         _model = StateObject(wrappedValue: appModel)
-        appModel.home.start()
+        HomeFeedStore.warmConnections()
     }
     var body: some Scene { WindowGroup { RootView().environmentObject(model).environmentObject(library) } }
 }
@@ -36,7 +36,10 @@ struct RootView: View {
         .onChange(of: systemScheme) { _, _ in model.refreshSystemAppearance() }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { library.flush() }
-            if phase == .background { model.home.background() }
+            if phase == .background {
+                model.home.background()
+                SwipeTimingStore.shared.flush()
+            }
             if phase == .active { model.startAppearanceTracking(); AccountService.shared.resumePendingUploads() }
         }
         .task { if AccountService.shared.hasCredentials { await AccountService.shared.verify() } }

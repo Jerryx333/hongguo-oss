@@ -3,6 +3,9 @@ import AVFoundation
 import Combine
 import UIKit
 import SwiftUI
+import OSLog
+
+private let feedLog = Logger(subsystem: "com.ooiua.hongguo.ios", category: "feed")
 
 /// A light tap felt when long-press 2× starts, in the feed and the full player.
 @MainActor enum Haptics {
@@ -73,6 +76,9 @@ final class FeedPreview: ObservableObject {
         }
 
         func releasePlayer() {
+            if player != nil {
+                feedLog.info("player release episode=\(self.address.episodeID, privacy: .public)")
+            }
             preroll?.cancel()
             preroll = nil
             player?.cancelPendingPrerolls()
@@ -101,21 +107,29 @@ final class FeedPreview: ObservableObject {
     private var skipped: Set<String> = []
     private var dataTask: Task<Void, Never>?
     private var dataID: String?
-    private var backingOff = false
+    private var retryWake: Task<Void, Never>?
+    private var homeExit: Task<Void, Never>?
     private var priming = false
     private var suspended = false
     private var measurement: SwipeMeasurement?
-    private var dataRetries: [String: Int] = [:]
+    private var dataRetries: [String: (failures: Int, nextAttemptAt: ContinuousClock.Instant)] = [:]
 
     func prime(_ dramas: [Drama]) {
-        guard dramaID == nil, !suspended else { return }
+        guard dramaID == nil, !suspended else {
+            feedLog.info("prime skipped: current page selected or suspended")
+            return
+        }
+        feedLog.info("prime count=\(dramas.count)")
         priming = true
         upcoming = Array(dramas.prefix(5))
         pump()
     }
 
     func suspend(releaseNeighbors: Bool = false) {
+        feedLog.info("suspend releaseNeighbors=\(releaseNeighbors)")
         suspended = true
+        retryWake?.cancel()
+        retryWake = nil
         endHold()
         player?.pause()
         stream?.pause()
@@ -125,7 +139,27 @@ final class FeedPreview: ObservableObject {
         }
     }
 
+    func leaveHome() {
+        suspend(releaseNeighbors: true)
+        guard homeExit == nil else { return }
+        homeExit = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(30)) }
+            catch { return }
+            self?.stop()
+        }
+    }
+
+    func warmSwipeCandidates() {
+        let candidates = Array(upcoming.prefix(2)).map(\.id) + [previousID].compactMap { $0 }
+        for id in candidates {
+            guard let address = retained[id]?.address ?? addresses[id], address.expires > Date() else { continue }
+            for url in [address.track.url] + address.track.backupURLs.prefix(2) { MediaConnections.warm(url) }
+        }
+    }
+
     func resume() {
+        homeExit?.cancel()
+        homeExit = nil
         guard suspended else { return }
         suspended = false
         if !paused, !ended { stream?.resume(); player?.play() }
@@ -156,7 +190,10 @@ final class FeedPreview: ObservableObject {
         previousID = index > 0 ? dramas[index - 1].id : nil
         upcoming = Array(dramas.dropFirst(index + 1).prefix(5))
         let window = Set(upcoming.map(\.id) + [drama.id] + [previousID].compactMap { $0 })
-        for id in Set(retained.keys).subtracting(window) { retained.removeValue(forKey: id)?.close() }
+        for id in Set(retained.keys).subtracting(window) {
+            feedLog.info("retained release id=\(id, privacy: .public) reason=outside-window")
+            retained.removeValue(forKey: id)?.close()
+        }
         let playerWindow = Set(upcoming.prefix(2).map(\.id) + [drama.id] + [previousID].compactMap { $0 })
         for (id, entry) in retained where !playerWindow.contains(id) {
             entry.releasePlayer()
@@ -173,9 +210,11 @@ final class FeedPreview: ObservableObject {
             if let oldID, oldID == previousID, let old, !old.ended,
                old.player?.currentItem?.status == .readyToPlay {
                 old.prerolled = rendered
+                feedLog.info("retained write id=\(oldID, privacy: .public) reason=previous-page")
                 retained[oldID] = old
             } else if let oldID, window.contains(oldID), let old, !failed {
                 old.releasePlayer()
+                feedLog.info("retained write id=\(oldID, privacy: .public) reason=previous-page")
                 retained[oldID] = old
             } else { old?.close() }
             foregroundReady = false
@@ -218,15 +257,18 @@ final class FeedPreview: ObservableObject {
                 }
                 let background = self.dataTask
                 if self.dataID == drama.id {
-                    if self.backingOff { background?.cancel() }
                     await background?.value
                     try Task.checkCancellation()
                 } else {
                     self.setForegroundReady(false)
                 }
                 var entry = self.retained.removeValue(forKey: drama.id)
+                if entry != nil {
+                    feedLog.info("retained release id=\(drama.id, privacy: .public) reason=selected")
+                }
                 if let prepared = entry, prepared.local == nil,
                    let expiry = prepared.address.track.playbackExpiry, expiry <= Date() {
+                    feedLog.info("prepared discard id=\(drama.id, privacy: .public) reason=expired")
                     prepared.close()
                     entry = nil
                 }
@@ -237,6 +279,7 @@ final class FeedPreview: ObservableObject {
                 } else {
                     mode = "cold"
                 }
+                feedLog.info("show id=\(drama.id, privacy: .public) mode=\(mode, privacy: .public) retainedAtSelection=\(availableAtSelection)")
                 let hadPreparedEntry = entry != nil
                 if Self.probeEnabled { self.probeMode = mode }
                 if entry == nil {
@@ -325,9 +368,15 @@ final class FeedPreview: ObservableObject {
             self.addressTasks[id] = nil
             if !request.isCancelled {
                 switch result {
-                case .success(let address): self.addresses[id] = address
-                case .failure: self.skipped.insert(id)
+                case .success(let address):
+                    self.addresses[id] = address
+                    feedLog.info("address complete id=\(id, privacy: .public) detailMS=\(Int(address.detailTime * 1000)) addressMS=\(Int(address.addressTime * 1000))")
+                case .failure:
+                    feedLog.info("address failed id=\(id, privacy: .public)")
+                    self.skipped.insert(id)
                 }
+            } else {
+                feedLog.info("address cancelled id=\(id, privacy: .public)")
             }
             self.pump()
         }
@@ -354,50 +403,106 @@ final class FeedPreview: ObservableObject {
     }
 
     private func pump() {
-        guard !suspended, dramaID != nil || priming else { return }
+        retryWake?.cancel()
+        retryWake = nil
+        guard !suspended, dramaID != nil || priming else {
+            feedLog.debug("pump skipped suspended=\(self.suspended) priming=\(self.priming)")
+            return
+        }
         let addressLimit = foregroundLoading && addressTasks[dramaID ?? ""] == nil ? 1 : 2
         for drama in upcoming where addressTasks.count < addressLimit {
             if addresses[drama.id] == nil, retained[drama.id] == nil, addressTasks[drama.id] == nil, !skipped.contains(drama.id) {
                 _ = startAddress(drama)
             }
         }
-        guard dataTask == nil, !foregroundLoading, currentEntry == nil || foregroundReady else { return }
+        guard !foregroundLoading, currentEntry == nil || foregroundReady else {
+            feedLog.debug("pump skipped reason=foreground loading=\(self.foregroundLoading)")
+            return
+        }
         if !priming {
             for drama in upcoming.prefix(2) {
                 if let entry = retained[drama.id], entry.player == nil, !entry.ended { warm(entry) }
             }
         }
-        guard let drama = (priming ? Array(upcoming.prefix(1)) : upcoming).first(where: { retained[$0.id] == nil && !skipped.contains($0.id) }),
-              let address = addresses[drama.id] else { return }
-        let id = drama.id
-        if address.expires <= Date() {
-            addresses[id] = nil
-            if addressTasks[id] == nil, addressTasks.count < addressLimit { _ = startAddress(drama) }
+        guard dataTask == nil else {
+            feedLog.debug("pump skipped reason=data-in-flight")
             return
         }
+        let now = ContinuousClock.now
+        var nextWake: ContinuousClock.Instant?
+        var candidate: (String, Address)?
+        for drama in (priming ? Array(upcoming.prefix(1)) : upcoming) {
+            let id = drama.id
+            if retained[id] != nil {
+                feedLog.debug("pump skipped id=\(id, privacy: .public) reason=retained")
+                continue
+            }
+            if skipped.contains(id) {
+                feedLog.debug("pump skipped id=\(id, privacy: .public) reason=failed")
+                continue
+            }
+            if let next = dataRetries[id]?.nextAttemptAt, next > now {
+                feedLog.debug("pump skipped id=\(id, privacy: .public) reason=backoff")
+                nextWake = min(nextWake ?? next, next)
+                continue
+            }
+            // Address lookups overlap, but a farther page must not take the
+            // single data slot while the nearest eligible page resolves.
+            guard let address = addresses[id] else {
+                feedLog.debug("pump waiting id=\(id, privacy: .public) reason=address")
+                break
+            }
+            if address.expires <= Date() {
+                feedLog.debug("pump waiting id=\(id, privacy: .public) reason=expired-address")
+                addresses[id] = nil
+                if addressTasks[id] == nil, addressTasks.count < addressLimit { _ = startAddress(drama) }
+                break
+            }
+            candidate = (id, address)
+            break
+        }
+        guard let (id, address) = candidate else {
+            if let nextWake {
+                retryWake = Task { [weak self] in
+                    do { try await Task.sleep(until: nextWake, clock: .continuous) }
+                    catch { return }
+                    self?.pump()
+                }
+            }
+            return
+        }
+        feedLog.info("pump selected id=\(id, privacy: .public) priming=\(self.priming)")
         dataID = id
         dataTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             defer {
                 self.dataTask = nil
                 self.dataID = nil
-                self.backingOff = false
                 self.pump()
             }
             do {
+                try Task.checkCancellation()
+                feedLog.info("prefetch start id=\(id, privacy: .public)")
+                if self.upcoming.prefix(2).contains(where: { $0.id == id }) {
+                    MediaConnections.warm(address.track.url)
+                }
                 let entry = try await self.prepare(address, preview: true)
-                guard !Task.isCancelled else { entry.close(); return }
+                guard !Task.isCancelled else { entry.close(); throw CancellationError() }
+                feedLog.info("prefetch complete id=\(id, privacy: .public)")
+                feedLog.info("retained write id=\(id, privacy: .public) reason=prefetch")
                 self.retained[id] = entry
                 self.dataRetries[id] = nil
             } catch {
-                guard !Task.isCancelled else { return }
+                if Task.isCancelled {
+                    feedLog.info("prefetch cancelled id=\(id, privacy: .public)")
+                    return
+                }
+                let reason = (error as? MediaError).map { String(describing: $0) } ?? "other"
+                feedLog.info("prefetch failed id=\(id, privacy: .public) reason=\(reason, privacy: .public)")
                 if let media = error as? MediaError, [.transport, .temporaryCDNFailure].contains(media) {
-                    let failures = (self.dataRetries[id] ?? 0) + 1
-                    self.dataRetries[id] = failures
+                    let failures = (self.dataRetries[id]?.failures ?? 0) + 1
                     if failures <= 3 {
-                        guard self.dramaID != id || !self.foregroundLoading else { return }
-                        self.backingOff = true
-                        try? await Task.sleep(for: .seconds(1 << (failures - 1)))
+                        self.dataRetries[id] = (failures, ContinuousClock.now + .seconds(1 << (failures - 1)))
                         return
                     }
                 }
@@ -411,10 +516,14 @@ final class FeedPreview: ObservableObject {
         entry.stream?.resume()
         player.isMuted = true
         entry.player = player
+        let episodeID = entry.address.episodeID
+        feedLog.info("player prebuild episode=\(episodeID, privacy: .public)")
         entry.preroll = Task { [weak entry, weak player] in
             await prerollPlayer(rate: 1, player: { player }) { [weak entry, weak player] ready in
                 Task { @MainActor in
-                    if let player, entry?.player === player, ready { entry?.prerolled = true }
+                    guard let player, entry?.player === player else { return }
+                    feedLog.info("player preroll episode=\(episodeID, privacy: .public) ready=\(ready)")
+                    if ready { entry?.prerolled = true }
                 }
             }
         }
@@ -538,6 +647,10 @@ final class FeedPreview: ObservableObject {
     }
 
     func stop() {
+        homeExit?.cancel()
+        homeExit = nil
+        retryWake?.cancel()
+        retryWake = nil
         detach()?.close()
         measurement = nil
         priming = false
@@ -557,7 +670,10 @@ final class FeedPreview: ObservableObject {
         addresses.removeAll()
         skipped.removeAll()
         dataRetries.removeAll()
-        for entry in retained.values { entry.close() }
+        for (id, entry) in retained {
+            feedLog.info("retained release id=\(id, privacy: .public) reason=stop")
+            entry.close()
+        }
         retained.removeAll()
     }
 

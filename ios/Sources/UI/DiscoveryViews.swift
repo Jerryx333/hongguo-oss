@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct HomeView: View {
     @EnvironmentObject private var model: AppModel
@@ -7,6 +8,7 @@ struct HomeView: View {
     @ObservedObject var loader: CatalogLoader
     let home: HomeFeedStore
     @State private var feed = "guess"
+    @Environment(\.scenePhase) private var scenePhase
     // 推荐 is the default channel and sits at the far right; the row opens scrolled to it.
     private let feeds = [("recommend", "热度精选"), ("latest", "最新短剧"), ("comic", "漫剧榜单"), ("guess", "推荐")]
     private var gridDramas: [Drama] {
@@ -25,7 +27,19 @@ struct HomeView: View {
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
-        .task { if loader.dramas.isEmpty && !loader.isLoading { load(reset: true) } }
+        .task(id: scenePhase) {
+            guard scenePhase == .active, loader.dramas.isEmpty, !loader.isLoading else { return }
+            if feed == "guess", model.appearance == .immersive, !account.hasCredentials {
+                home.load(feed: feed, reset: true, primeIf: { [weak model] in
+                    guard let model else { return false }
+                    return UIApplication.shared.applicationState == .active
+                        && model.appearance == .immersive && model.feedOnScreen
+                        && model.playback == nil && !AccountService.shared.hasCredentials
+                })
+            } else {
+                load(reset: true)
+            }
+        }
         .onChange(of: feed) { _, _ in load(reset: true) }
         // Login, logout or switching account changes whose feed 猜你喜欢 shows.
         .onChange(of: account.guessOwner) { _, _ in if feed == "guess" { load(reset: true) } }
@@ -118,12 +132,6 @@ final class HomeFeedStore {
     private var guessPager: GuessPager?
     private var startupPriming = false
 
-    func start() {
-        Self.warmConnections()
-        startupPriming = true
-        load(feed: "guess", reset: true, prime: true)
-    }
-
     func background() {
         startupPriming = false
         preview.stop()
@@ -135,10 +143,10 @@ final class HomeFeedStore {
         Task { await DramaAPI.shared.warmConnections() }
     }
 
-    func load(feed: String, reset: Bool, prime: Bool = false) {
+    func load(feed: String, reset: Bool, primeIf: (() -> Bool)? = nil) {
         let account = AccountService.shared
         if reset {
-            if !prime { startupPriming = false }
+            startupPriming = primeIf != nil
             preview.stop()
         }
         guard feed == "guess" else {
@@ -156,9 +164,9 @@ final class HomeFeedStore {
         loader.load(reset: restart) { [weak self] _ in
             let page = try await pager.next()
             try Task.checkCancellation()
-            if prime, let self, self.startupPriming {
+            if let primeIf, let self, self.startupPriming {
                 self.startupPriming = false
-                self.preview.prime(page.dramas)
+                if primeIf() { self.preview.prime(page.dramas) }
             }
             return page
         }
@@ -201,6 +209,7 @@ private struct ImmersiveFeed: View {
                         }.scrollTargetLayout()
                         .background(FeedPanObserver { state in
                             if state == .began {
+                                preview.warmSwipeCandidates()
                                 fingerDown = true
                                 swipeOrigin = preview.dramaID
                                 releasedAt = nil
@@ -244,12 +253,15 @@ private struct ImmersiveFeed: View {
         // Short interruptions keep the active entry. Backgrounding releases the preview window.
         .onAppear {
             visible = true; model.feedOnScreen = true
-            HomeFeedStore.warmConnections()
+            fingerDown = false
+            swipeOrigin = nil
+            releasedAt = nil
             syncPreview()
         }
         .onDisappear {
             visible = false; model.feedOnScreen = false; model.refreshSystemAppearance()
-            if scenePhase != .background { preview.suspend(releaseNeighbors: true) }
+            if scenePhase != .background { preview.leaveHome() }
+            SwipeTimingStore.shared.flush()
         }
         .onChange(of: model.playback == nil) { _, _ in syncPreview() }
         .onChange(of: scenePhase) { _, _ in syncPreview() }
@@ -257,7 +269,11 @@ private struct ImmersiveFeed: View {
 
     private func syncPreview() {
         if scenePhase == .background { preview.stop(); return }
-        if model.playback != nil { preview.suspend(releaseNeighbors: true); return }
+        if model.playback != nil {
+            preview.leaveHome()
+            SwipeTimingStore.shared.flush()
+            return
+        }
         if scenePhase == .inactive { preview.suspend(); return }
         guard visible, !fingerDown, loader.dramas.indices.contains(index) else { return }
         preview.resume()

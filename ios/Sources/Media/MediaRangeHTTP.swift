@@ -18,6 +18,7 @@ enum MediaConnections {
     private static let routesKey = "playback.cdnBySuffix.v1"
     private static let lock = NSLock()
     private static var warmed: [String: TimeInterval] = [:]
+    static let userAgent = "Mozilla/5.0"
     static let session = URLSession(configuration: configuration(.ephemeral))
     static var http3: Bool { UserDefaults.standard.bool(forKey: "playback.tryHTTP3") }
 
@@ -50,6 +51,7 @@ enum MediaConnections {
         warmed[host] = now
         var request = URLRequest(url: origin, timeoutInterval: 3)
         request.httpMethod = "HEAD"
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.assumesHTTP3Capable = http3
         let task = session.dataTask(with: request) { _, _, _ in }
         task.delegate = NoRedirect.shared
@@ -283,6 +285,10 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private var task: URLSessionDataTask?
     private var cancelled = false
     private var suspended = false
+    private var pendingWrites = 0
+    private var readsPausedForWrites = false
+    // Updated on the delegate queue. Each batch waits for the preceding batch off that queue.
+    private var writeTail: Task<Void, Error>?
     private var idleTimeout = false
     private var lastDataAt: TimeInterval = 0
     private var idleTimer: DispatchSourceTimer?
@@ -290,6 +296,7 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private var bytes = Data()
     private var total = 0
     private var startedAt: TimeInterval = 0
+    private var lastByteAt: TimeInterval = 0
     private var firstByteAt: TimeInterval = 0
     private var expected = 0
     private var networkProtocol: String?
@@ -347,13 +354,12 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
             session = URLSession(configuration: MediaConnections.configuration(supplied), delegate: self, delegateQueue: queue)
             ownedSession = session
         } else {
-            MediaConnections.warm(url)
             session = MediaConnections.session
         }
         var request = URLRequest(url: url)
         request.httpShouldHandleCookies = false
         request.assumesHTTP3Capable = supplied == nil && MediaConnections.http3
-        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        request.setValue(MediaConnections.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
         let task = session.dataTask(with: request)
@@ -380,6 +386,7 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         defer { lock.unlock() }
         guard suspended != value, !cancelled, !idleTimeout else { return }
         suspended = value
+        guard !readsPausedForWrites else { return }
         if value { task?.suspend() }
         else {
             lastDataAt = ProcessInfo.processInfo.systemUptime
@@ -397,7 +404,7 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
 
     private func checkIdle() {
         lock.lock()
-        guard let task, !cancelled, !idleTimeout, !suspended, ProcessInfo.processInfo.systemUptime - lastDataAt >= 15 else {
+        guard let task, !cancelled, !idleTimeout, !suspended, pendingWrites == 0, ProcessInfo.processInfo.systemUptime - lastDataAt >= 15 else {
             lock.unlock()
             return
         }
@@ -479,11 +486,13 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         guard data.count <= expected - received else { failure = MediaError.invalidMedia; dataTask.cancel(); return }
         lock.lock()
         lastDataAt = ProcessInfo.processInfo.systemUptime
-        if received == 0 { firstByteAt = lastDataAt }
+        lastByteAt = lastDataAt
+        if received == 0 { firstByteAt = lastByteAt }
         lock.unlock()
         if received == 0 { firstByte?(firstByteAt - startedAt) }
         received += data.count
         guard let consume else { bytes.append(data); return }
+        var blocks: [(offset: Int, bytes: Data)] = []
         var cursor = data.startIndex
         while cursor < data.endIndex {
             let blockLength = min(ProgressiveCache.blockSize, expected - emitted)
@@ -491,40 +500,97 @@ final class MediaRangeHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendabl
             bytes.append(contentsOf: data[cursor..<(cursor + count)])
             cursor += count
             guard bytes.count == blockLength else { continue }
-            let block = bytes
-            let offset = range.lowerBound + emitted
+            blocks.append((range.lowerBound + emitted, bytes))
             bytes = Data()
-            // Apply backpressure to the serial delegate queue until the block is stored.
-            let consumed = DispatchSemaphore(value: 0)
-            Task {
-                defer { consumed.signal() }
-                do { try await consume(offset, block) }
-                catch { self.failure = error }
-            }
-            consumed.wait()
-            if failure != nil { dataTask.cancel(); return }
             emitted += blockLength
         }
+        guard !blocks.isEmpty else { return }
+        enqueueWrite(blocks, consume: consume)
     }
+
+    private func enqueueWrite(_ blocks: [(offset: Int, bytes: Data)], consume: @escaping ChunkConsumer) {
+        lock.lock()
+        guard !cancelled, !idleTimeout else { lock.unlock(); return }
+        // The final batch only needs a completion barrier. Pausing here can
+        // delay delivery of the network completion for a fully received range.
+        if received < expected, !readsPausedForWrites {
+            readsPausedForWrites = true
+            if !suspended { task?.suspend() }
+        }
+        pendingWrites += 1
+        lock.unlock()
+
+        let previous = writeTail
+        writeTail = Task {
+            defer { self.finishWrite() }
+            do {
+                try await previous?.value
+                for block in blocks {
+                    guard !self.transferCancelled else { throw CancellationError() }
+                    try await consume(block.offset, block.bytes)
+                }
+            } catch {
+                self.lock.withLock { self.task?.cancel() }
+                throw error
+            }
+        }
+    }
+
+    private var transferCancelled: Bool {
+        lock.withLock { cancelled || idleTimeout }
+    }
+
+    private func finishWrite() {
+        lock.withLock {
+            pendingWrites -= 1
+            if pendingWrites == 0, readsPausedForWrites {
+                readsPausedForWrites = false
+                guard !cancelled, !idleTimeout, !suspended else { return }
+                lastDataAt = ProcessInfo.processInfo.systemUptime
+                task?.resume()
+            }
+        }
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
         networkProtocol = metrics.transactionMetrics.last?.networkProtocolName
         reusedConnection = metrics.transactionMetrics.last?.isReusedConnection
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.withLock {
+            self.task = nil
+            idleTimer?.cancel()
+            idleTimer = nil
+        }
+        let writes = writeTail
+        writeTail = nil
+        guard let writes else {
+            complete(networkError: error, writeError: nil)
+            return
+        }
+        Task {
+            let result = await writes.result
+            session.delegateQueue.addOperation {
+                switch result {
+                case .success: self.complete(networkError: error, writeError: nil)
+                case .failure(let writeError): self.complete(networkError: error, writeError: writeError)
+                }
+            }
+        }
+    }
+
+    private func complete(networkError error: Error?, writeError: Error?) {
         lock.lock()
         let completion = continuation
         continuation = nil
         let wasCancelled = cancelled
         let timedOut = idleTimeout
-        let completedAt = lastDataAt
-        self.task = nil
-        idleTimer?.cancel()
-        idleTimer = nil
+        let completedAt = lastByteAt
         lock.unlock()
         if wasCancelled { completion?.resume(throwing: CancellationError()) }
         else if timedOut { completion?.resume(throwing: MediaError.temporaryCDNFailure) }
-        else if let failure { completion?.resume(throwing: failure) }
+        else if let failure = failure ?? writeError { completion?.resume(throwing: failure) }
         else if let error {
             let code = (error as? URLError)?.code
             if code == .cancelled { completion?.resume(throwing: CancellationError()) }

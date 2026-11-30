@@ -130,7 +130,12 @@ struct PlayerScreen: View {
                 surface.closedInBackground = { session.suspend() }
                 session.onSlide = { target in slide(to: target) }; session.start()
             }
-            .onDisappear { session.stop(); surface.unbind(); InterfaceOrientationLock.lock(InterfaceOrientationLock.free, rotate: false) }
+            .onDisappear {
+                SwipeTimingStore.shared.flush()
+                session.stop()
+                surface.unbind()
+                InterfaceOrientationLock.lock(InterfaceOrientationLock.free, rotate: false)
+            }
             // Only a real move to the background pauses: an episode that is playing then goes on in the small window
             // (the system starts it as the app leaves), and anything else stops as before.
             .onChange(of: scenePhase) { _, phase in
