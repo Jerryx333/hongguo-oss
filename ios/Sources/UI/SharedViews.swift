@@ -1,28 +1,77 @@
 import SwiftUI
 
-/// Mount only for the lifetime of one wait. Leaving that state cancels the timer.
+/// Keep this view mounted across changes to the waiting state.
 struct DelayedLoading<Content: View>: View {
-    @State private var visible = false
+    let waiting: Bool
+    var announcement: String? = "正在加载"
+    @State private var shownAt: ContinuousClock.Instant?
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        Group {
-            if visible {
+        ZStack {
+            Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
+            if shownAt != nil {
                 content().transition(.asymmetric(insertion: .opacity, removal: .identity))
             }
         }
-        .task {
-            do { try await Task.sleep(for: LoadingPresentation.delay) }
-            catch { return }
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeIn(duration: 0.2)) { visible = true }
+        .allowsHitTesting(false)
+        .task(id: waiting) {
+            let clock = ContinuousClock()
+            do {
+                if waiting {
+                    guard shownAt == nil else { return }
+                    try await clock.sleep(for: .milliseconds(600))
+                    try Task.checkCancellation()
+                    withAnimation(.easeIn(duration: 0.2)) { shownAt = clock.now }
+                    if let announcement { AccessibilityNotification.Announcement(announcement).post() }
+                } else if let shownAt {
+                    let deadline = max(shownAt + .milliseconds(400), clock.now + .milliseconds(150))
+                    try await clock.sleep(until: deadline)
+                    try Task.checkCancellation()
+                    self.shownAt = nil
+                }
+            } catch is CancellationError {
+                // A new waiting state or view removal cancels the pending update.
+            } catch {
+                assertionFailure("Unexpected loading timer error: \(error)")
+            }
         }
     }
 }
 
-private enum LoadingPresentation {
-    static let delay: Duration = .milliseconds(600)
+#if DEBUG && targetEnvironment(simulator)
+struct LoadingDelayDemo: View {
+    @State private var waiting = false
+    @State private var run = 0
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Button("模拟加载 2 秒") { start() }.disabled(waiting)
+            ZStack {
+                DelayedLoading(waiting: waiting) {
+                    ProgressView().accessibilityLabel("正在加载")
+                }
+            }.frame(height: 44)
+            Text(waiting ? "模拟等待中" : "模拟等待结束")
+        }
+        .onAppear { start() }
+        .task(id: run) {
+            guard waiting else { return }
+            do { try await Task.sleep(for: .seconds(2)) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            waiting = false
+        }
+    }
+
+    private func start() {
+        waiting = true
+        run += 1
+    }
 }
+
+#Preview("离线加载提示") { LoadingDelayDemo() }
+#endif
 
 struct PosterView: View {
     let drama: Drama
@@ -120,14 +169,14 @@ struct LoadMoreView: View {
     var delaysLoading = false
     let action: () -> Void
     var body: some View {
-        Group {
-            if loader.isLoading {
-                if delaysLoading { DelayedLoading { progress } }
-                else { progress }
+        VStack(spacing: 0) {
+            if delaysLoading {
+                DelayedLoading(waiting: loader.isLoading, announcement: "正在寻找好故事") { progress }
             }
-            else if let error = loader.error { FailureView(message: error, retry: action) }
+            if loader.isLoading && !delaysLoading { progress }
+            else if !loader.isLoading, let error = loader.error { FailureView(message: error, retry: action) }
             else if loader.hasMore && !delaysLoading { ProgressView().frame(maxWidth: .infinity).padding(20) }
-            else if !loader.hasMore && !loader.dramas.isEmpty { Text("已经看到最后一部了").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(20) }
+            else if !loader.isLoading && !loader.hasMore && !loader.dramas.isEmpty { Text("已经看到最后一部了").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(20) }
         }
     }
 

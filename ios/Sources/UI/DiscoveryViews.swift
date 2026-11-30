@@ -227,11 +227,12 @@ private struct ImmersiveFeed: View {
                     .ignoresSafeArea()
                     .accessibilityIdentifier("immersive_feed")
                     if isLast {
-                        Group {
-                            if loader.error == nil && loader.isLoading {
-                                DelayedLoading { endBanner(("正在加载更多…", nil, {})) }
-                            } else if let banner {
+                        VStack(spacing: 0) {
+                            if !loader.isLoading, let banner {
                                 endBanner(banner)
+                            }
+                            DelayedLoading(waiting: loader.error == nil && loader.isLoading, announcement: "正在加载更多") {
+                                endBanner(("正在加载更多…", nil, {}))
                             }
                         }.padding(.top, insets.top + 64)
                     }
@@ -320,16 +321,17 @@ private struct ImmersiveFeed: View {
         }.foregroundStyle(.white).padding(.horizontal, 8).padding(.top, 2)
     }
 
-    @ViewBuilder private var placeholder: some View {
-        if loader.isLoading {
-            DelayedLoading {
+    private var placeholder: some View {
+        VStack(spacing: 0) {
+            if !loader.isLoading {
+                VStack(spacing: 12) {
+                    Text(loader.error ?? "这一组暂时没有剧集").font(.subheadline).foregroundStyle(.white).multilineTextAlignment(.center)
+                    Button("重新加载") { load(true) }.buttonStyle(.bordered).tint(.white)
+                }.padding(24)
+            }
+            DelayedLoading(waiting: loader.isLoading, announcement: "正在准备推荐") {
                 HStack(spacing: 12) { ProgressView().tint(.white); Text("正在准备推荐…").font(.subheadline).foregroundStyle(.white.opacity(0.8)) }
             }
-        } else {
-            VStack(spacing: 12) {
-                Text(loader.error ?? "这一组暂时没有剧集").font(.subheadline).foregroundStyle(.white).multilineTextAlignment(.center)
-                Button("重新加载") { load(true) }.buttonStyle(.bordered).tint(.white)
-            }.padding(24)
         }
     }
 
@@ -379,12 +381,11 @@ private struct ImmersivePage: View {
                 Image(systemName: "play.fill").font(.system(size: 54)).foregroundStyle(.white.opacity(0.8))
                     .frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false)
             }
-            if active && !preview.failed && !preview.ended && !preview.paused
-                && (!preview.rendered || preview.buffering) {
-                DelayedLoading {
-                    ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .allowsHitTesting(false)
-                }.id(preview.rendered)
+            if active && !preview.failed && !preview.ended && !preview.paused {
+                DelayedLoading(waiting: !preview.rendered || preview.buffering) {
+                    ProgressView().tint(.white).accessibilityLabel("正在加载")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
             if active && preview.holding {
                 HoldSpeedBadge()
@@ -417,11 +418,11 @@ private struct ImmersivePage: View {
                 Button { playFull() } label: {
                     ZStack {
                         HStack(spacing: 6) {
-                            ZStack {
+                            HStack(spacing: 0) {
                                 Image(systemName: continues ? "forward.end.fill" : "play.fill")
                                     .opacity(model.openingDramaID == drama.id ? 0 : 1)
-                                if model.openingDramaID == drama.id {
-                                    DelayedLoading { ProgressView().tint(.white) }
+                                DelayedLoading(waiting: model.openingDramaID == drama.id, announcement: nil) {
+                                    ProgressView().tint(.white).accessibilityHidden(true)
                                 }
                             }
                             Text(continues ? "继续播放" : "立即播放").font(.system(size: 15, weight: .semibold))
@@ -434,6 +435,8 @@ private struct ImmersivePage: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                         .scaleEffect(continues ? 1.02 : 1)
                 }.buttonStyle(.plain).padding(.trailing, 6).accessibilityIdentifier("immersive_play_\(index)")
+                    .accessibilityValue(model.openingDramaID == drama.id ? "正在打开" : "")
+                    .disabled(model.openingDramaID == drama.id)
                     .animation(.spring(response: 0.45, dampingFraction: 0.78), value: continues)
                 if roomy { Text("上滑看下一部").font(.caption2).foregroundStyle(.white.opacity(0.55)).frame(maxWidth: .infinity) }
             }.padding(.leading, 16 + insets.leading).padding(.trailing, 10 + insets.trailing).padding(.bottom, 16 + insets.bottom)
@@ -506,7 +509,7 @@ struct DiscoverView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 23) {
-                    if filtersLoading { DelayedLoading { ProgressView("正在读取筛选条件…") } }
+                    DelayedLoading(waiting: filtersLoading, announcement: "正在读取筛选条件") { ProgressView("正在读取筛选条件…") }
                     if let filtersError { FailureView(message: filtersError) { Task { await loadFilters() } } }
                     ForEach(groups, id: \.id) { group in
                         VStack(alignment: .leading, spacing: 10) {

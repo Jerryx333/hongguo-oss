@@ -17,6 +17,7 @@ struct PlayerScreen: View {
     // Page drag: the current picture follows the finger and the neighbouring episode number slides in.
     @State private var pageHeight: CGFloat = 1
     @State private var dragOffset: CGFloat = 0
+    @State private var revealedPlayID: UUID?
     @State private var dragging = false
     @State private var sliding = false
     @State private var slideTarget: Int?
@@ -86,16 +87,7 @@ struct PlayerScreen: View {
                     Spacer(minLength: 10)
                     if dragging || sliding { EmptyView() }
                     else if let error = session.error { errorPanel(error) }
-                    else if !session.rendered && (session.preparing || session.player != nil) {
-                        DelayedLoading { preparationPanel.allowsHitTesting(false) }.id(session.playID)
-                    }
-                    else if session.buffering {
-                        DelayedLoading { ProgressView().tint(.white).scaleEffect(1.4).allowsHitTesting(false) }
-                    }
-                    else if chromeHidden { EmptyView() }
-                    else if !session.isPlaying && session.player != nil {
-                        Button(action: session.toggle) { Image(systemName: "play.fill").font(.system(size: 38)).frame(width: 82, height: 82).background(.black.opacity(0.3), in: Circle()) }.buttonStyle(.plain).accessibilityLabel("继续播放")
-                    }
+                    else { playbackStatus }
                     Spacer(minLength: 10)
                     if let end = session.endMessage { chrome { Text(end).font(.caption).foregroundStyle(.white.opacity(0.8)).padding(.bottom, 12) } }
                     chrome { bottomBar(compact: geometry.size.height < 420) }
@@ -274,14 +266,23 @@ struct PlayerScreen: View {
             }
             // Keep the previous frame or cover in place until the new picture is ready.
             ZStack {
-                episodeCover(session.episode.index).opacity(session.transitionFrame == nil ? 1 : 0)
-                if let frame = session.transitionFrame {
+                let frame = session.transitionCoverFrame
+                episodeCover(session.episode.index).opacity(frame == nil ? 1 : 0)
+                if let frame {
                     Color.black
                     Image(uiImage: frame).resizable().scaledToFit().accessibilityHidden(true)
                 }
             }
-            .opacity(session.rendered ? 0 : 1)
-            .animation(session.rendered ? .easeOut(duration: 0.24) : nil, value: session.rendered)
+            .opacity(revealedPlayID == session.playID ? 0 : 1)
+            .onChange(of: session.rendered, initial: true) { _, rendered in
+                guard rendered else { return }
+                let ticket = session.playID
+                withAnimation(.easeOut(duration: 0.24), completionCriteria: .removed) {
+                    revealedPlayID = ticket
+                } completion: {
+                    session.finishTransitionFade(ticket: ticket)
+                }
+            }
             if surface.pipActive {
                 VStack(spacing: 10) { Image(systemName: "pip").font(.system(size: 34)); Text("正在小窗播放").font(.subheadline) }.foregroundStyle(.white.opacity(0.6))
             }
@@ -376,6 +377,30 @@ struct PlayerScreen: View {
             }
             Button { library.toggleFavorite(session.detail.drama) } label: { Image(systemName: library.isFavorite(session.detail.drama) ? "star.fill" : "star").font(.title3).foregroundStyle(library.isFavorite(session.detail.drama) ? .yellow : .white).frame(width: 44, height: 44) }.accessibilityLabel(library.isFavorite(session.detail.drama) ? "取消本机收藏" : "添加本机收藏")
         }.buttonStyle(.plain)
+    }
+
+    private var playbackStatus: some View {
+        VStack(spacing: 0) {
+            if !session.pausedByUser {
+                DelayedLoading(waiting: !session.rendered && (session.preparing || session.player != nil),
+                               announcement: "正在准备首帧") {
+                    preparationPanel
+                }.id(session.playID)
+            }
+            if !chromeHidden {
+                if session.player != nil && (session.pausedByUser || (session.rendered && !session.isPlaying && !session.buffering)) {
+                    Button(action: session.toggle) {
+                        Image(systemName: "play.fill").font(.system(size: 38)).frame(width: 82, height: 82)
+                            .background(.black.opacity(0.3), in: Circle())
+                    }.buttonStyle(.plain).accessibilityLabel("继续播放")
+                }
+                if !session.pausedByUser {
+                    DelayedLoading(waiting: session.rendered && session.buffering) {
+                        ProgressView().tint(.white).scaleEffect(1.4).accessibilityLabel("正在加载")
+                    }.id(session.playID)
+                }
+            }
+        }
     }
 
     private var preparationPanel: some View {

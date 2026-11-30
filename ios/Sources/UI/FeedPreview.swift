@@ -551,7 +551,7 @@ final class FeedPreview: ObservableObject {
                 self.setForegroundReady(false)
             }
         })
-        observations.append(player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, change in
+        observations.append(player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, change in
             let playbackStarted = change.newValue == .playing
             let observedAt = ProcessInfo.processInfo.systemUptime
             Task { @MainActor in

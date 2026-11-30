@@ -11,9 +11,24 @@ struct HongguoApp: App {
         URLCache.shared = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 200 * 1024 * 1024)
         let appModel = AppModel()
         _model = StateObject(wrappedValue: appModel)
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-debug.loadingDelayDemo") { return }
+        #endif
         HomeFeedStore.warmConnections()
     }
-    var body: some Scene { WindowGroup { RootView().environmentObject(model).environmentObject(library) } }
+    var body: some Scene {
+        WindowGroup {
+            #if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("-debug.loadingDelayDemo") {
+                LoadingDelayDemo()
+            } else {
+                RootView().environmentObject(model).environmentObject(library)
+            }
+            #else
+            RootView().environmentObject(model).environmentObject(library)
+            #endif
+        }
+    }
 }
 
 struct RootView: View {
@@ -59,18 +74,18 @@ struct RootView: View {
         .toolbarBackground(.visible, for: .tabBar)
         .environment(\.colorScheme, model.isDark ? .dark : .light)
     }
-    @ViewBuilder private var openingOverlay: some View {
-        if let dramaID = model.openingDramaID {
-            Color.clear.ignoresSafeArea().contentShape(Rectangle())
-                .overlay {
-                    DelayedLoading {
-                        ZStack {
-                            Color.black.opacity(0.12).ignoresSafeArea()
-                            ProgressView("正在获取选集…").padding(23)
-                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 19))
-                        }
-                    }.id(dramaID)
+    private var openingOverlay: some View {
+        ZStack {
+            if model.openingDramaID != nil {
+                Color.clear.ignoresSafeArea().contentShape(Rectangle())
+            }
+            DelayedLoading(waiting: model.openingDramaID != nil, announcement: "正在获取选集") {
+                ZStack {
+                    Color.black.opacity(0.12).ignoresSafeArea()
+                    ProgressView("正在获取选集…").padding(23)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 19))
                 }
+            }
         }
     }
     private var openErrorVisible: Binding<Bool> { Binding(get: { model.openError != nil }, set: { if !$0 { model.openError = nil } }) }

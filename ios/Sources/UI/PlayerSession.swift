@@ -51,6 +51,8 @@ final class PlayerSession: ObservableObject {
     private var output: AVPlayerItemVideoOutput?
     private let imageContext = CIContext()
     @Published private(set) var transitionFrame: UIImage?
+    private var fadingFrame: UIImage?
+    var transitionCoverFrame: UIImage? { fadingFrame ?? transitionFrame }
     private var warmed: Warmed?
     private var measurement: SwipeMeasurement?
     private var switchStarted: (target: Int, time: TimeInterval)?
@@ -93,7 +95,7 @@ final class PlayerSession: ObservableObject {
     private var episodeAddressTask: Task<Void, Never>?
     private static var detailSeed: (seriesID: String, episodeID: String, entry: PrefetchedTrack)?
     private static var detailSeedExpiry: Task<Void, Never>?
-    private var pausedByUser = false
+    @Published private(set) var pausedByUser = false
     private var currentURL: URL?
     private var foregroundReadAhead = true
     private var currentStream: ProgressivePlayback?
@@ -205,6 +207,7 @@ final class PlayerSession: ObservableObject {
         retrying = recovering
         recoveryPending = false
         if rendered { captureFrame() }
+        fadingFrame = nil
         finishStall(action: recovering ? "重新打开本集" : "切集或重新播放")
         saveProgress(flush: true)
         requestTask?.cancel(); requestTask = nil
@@ -564,21 +567,24 @@ final class PlayerSession: ObservableObject {
 
     func firstFrame(ticket: UUID, at time: TimeInterval) {
         guard ticket == playID, !rendered, let player, !stopped else { return }
+        fadingFrame = transitionFrame
         rendered = true; buffering = false
         measurement?.frame(at: time)
         #if DEBUG && targetEnvironment(simulator)
         if Self.switchProbeEnabled { probeFirstFrameAt = time }
         #endif
         updateWarmDownload()
-        Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
-            if let self, self.playID == ticket { self.transitionFrame = nil }
-        }
         if recordsLocalHistory {
             let value = player.currentTime().seconds
             app.library.record(drama: detail.drama, episode: episode, position: value.isFinite ? max(0, value) : position)
             app.library.flush()
         }
+    }
+
+    func finishTransitionFade(ticket: UUID) {
+        guard playID == ticket, rendered else { return }
+        if transitionFrame === fadingFrame { transitionFrame = nil }
+        fadingFrame = nil
     }
 
     func toggle() { if finished { load(index: index, startAt: 0) } else if isPlaying || (player?.rate ?? 0) > 0 { pause() } else { pausedByUser = false; endHold(); endMessage = nil; currentStream?.resume(); setRate(app.speed); startWarmup() } }
@@ -629,7 +635,7 @@ final class PlayerSession: ObservableObject {
     }
     func releaseGesture() {
         let resume = resumeAfterGesture; resumeAfterGesture = false
-        if rendered { transitionFrame = nil }
+        if rendered, transitionFrame !== fadingFrame { transitionFrame = nil }
         guard resume, !stopped, !finished, error == nil, player != nil else { return }
         endMessage = nil; currentStream?.resume(); setRate(app.speed)
     }
