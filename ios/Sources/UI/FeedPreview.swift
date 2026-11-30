@@ -36,6 +36,7 @@ final class FeedPreview: ObservableObject {
     @Published private(set) var dramaID: String?
     @Published private(set) var player: AVPlayer?
     @Published private(set) var rendered = false
+    @Published private(set) var buffering = false
     @Published private(set) var paused = false
     @Published private(set) var ended = false
     @Published private(set) var failed = false
@@ -550,11 +551,13 @@ final class FeedPreview: ObservableObject {
                 self.setForegroundReady(false)
             }
         })
-        observations.append(player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, change in
+        observations.append(player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, change in
             let playbackStarted = change.newValue == .playing
             let observedAt = ProcessInfo.processInfo.systemUptime
             Task { @MainActor in
                 guard let self, self.ticket == ticket else { return }
+                let waiting = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                if self.buffering != waiting { self.buffering = waiting }
                 if playbackStarted {
                     self.measurement?.playing(at: observedAt)
                     if Self.probeEnabled, self.probePlaying == nil { self.probePlaying = observedAt }
@@ -634,6 +637,7 @@ final class FeedPreview: ObservableObject {
         task = nil
         ticket = UUID()
         observations.removeAll()
+        buffering = false
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
         if let player, let timeObserver { player.removeTimeObserver(timeObserver) }

@@ -85,10 +85,14 @@ struct PlayerScreen: View {
                     chrome { topBar }
                     Spacer(minLength: 10)
                     if dragging || sliding { EmptyView() }
-                    else if session.preparing { preparationPanel.allowsHitTesting(false) }
                     else if let error = session.error { errorPanel(error) }
+                    else if !session.rendered && (session.preparing || session.player != nil) {
+                        DelayedLoading { preparationPanel.allowsHitTesting(false) }.id(session.playID)
+                    }
+                    else if session.buffering {
+                        DelayedLoading { ProgressView().tint(.white).scaleEffect(1.4).allowsHitTesting(false) }
+                    }
                     else if chromeHidden { EmptyView() }
-                    else if session.buffering { ProgressView().tint(.white).scaleEffect(1.4).allowsHitTesting(false) }
                     else if !session.isPlaying && session.player != nil {
                         Button(action: session.toggle) { Image(systemName: "play.fill").font(.system(size: 38)).frame(width: 82, height: 82).background(.black.opacity(0.3), in: Circle()) }.buttonStyle(.plain).accessibilityLabel("继续播放")
                     }
@@ -268,13 +272,12 @@ struct PlayerScreen: View {
                         .transition(.opacity)
                 }
             }
-            // Fade the picture in once its first frame is on screen instead of popping from black; cover instantly on switch.
+            // Keep the previous frame or cover in place until the new picture is ready.
             ZStack {
-                Color.black
+                episodeCover(session.episode.index).opacity(session.transitionFrame == nil ? 1 : 0)
                 if let frame = session.transitionFrame {
+                    Color.black
                     Image(uiImage: frame).resizable().scaledToFit().accessibilityHidden(true)
-                } else if dragging || sliding {
-                    EpisodePlaceholder(number: session.episode.index, title: session.detail.drama.title)
                 }
             }
             .opacity(session.rendered ? 0 : 1)
@@ -291,9 +294,18 @@ struct PlayerScreen: View {
             if sliding, slideTarget == index, let frame = session.transitionFrame {
                 Image(uiImage: frame).resizable().scaledToFit().accessibilityHidden(true)
             } else {
-                EpisodePlaceholder(number: session.detail.episodes[index].index, title: session.detail.drama.title)
+                episodeCover(session.detail.episodes[index].index)
             }
         }
+    }
+
+    private func episodeCover(_ number: Int) -> some View {
+        Color(hex: 0x141416).overlay {
+            AsyncImage(url: URL(string: session.detail.drama.coverURL)) { phase in
+                if let image = phase.image { image.resizable().scaledToFill() }
+                else { EpisodePlaceholder(number: number, title: session.detail.drama.title) }
+            }
+        }.clipped().accessibilityHidden(true)
     }
 
     private func dragChanged(_ translation: CGFloat) {

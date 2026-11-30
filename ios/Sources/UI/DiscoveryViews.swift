@@ -67,7 +67,7 @@ struct HomeView: View {
                     ForEach(gridDramas) { drama in NavigationLink { DetailView(drama: drama) } label: { DramaPoster(drama: drama) }.buttonStyle(.plain).accessibilityIdentifier("home.grid.\(drama.id)").onAppear { loader.itemAppeared(drama) { load() } } }
                 }
                 if loader.dramas.isEmpty && !loader.isLoading && loader.error == nil { EmptyStateView(symbol: "sparkles.tv", title: "这一页暂时没有剧集", message: "可以刷新，或切换上方的内容类型。") }
-                LoadMoreView(loader: loader) { load(reset: loader.dramas.isEmpty) }
+                LoadMoreView(loader: loader, delaysLoading: true) { load(reset: loader.dramas.isEmpty) }
             }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 24)
         }.refreshable { load(reset: true) }
     }
@@ -226,7 +226,15 @@ private struct ImmersiveFeed: View {
                     .scrollPosition(id: $current, anchor: .top)
                     .ignoresSafeArea()
                     .accessibilityIdentifier("immersive_feed")
-                    if isLast, let banner { endBanner(banner).padding(.top, insets.top + 64) }
+                    if isLast {
+                        Group {
+                            if loader.error == nil && loader.isLoading {
+                                DelayedLoading { endBanner(("正在加载更多…", nil, {})) }
+                            } else if let banner {
+                                endBanner(banner)
+                            }
+                        }.padding(.top, insets.top + 64)
+                    }
                 }
                 // Side insets too: the iPhone Duo cover screen puts the status bar and camera along the trailing edge.
                 topBar.padding(.top, insets.top).padding(.leading, insets.leading).padding(.trailing, insets.trailing)
@@ -314,7 +322,9 @@ private struct ImmersiveFeed: View {
 
     @ViewBuilder private var placeholder: some View {
         if loader.isLoading {
-            HStack(spacing: 12) { ProgressView().tint(.white); Text("正在准备推荐…").font(.subheadline).foregroundStyle(.white.opacity(0.8)) }
+            DelayedLoading {
+                HStack(spacing: 12) { ProgressView().tint(.white); Text("正在准备推荐…").font(.subheadline).foregroundStyle(.white.opacity(0.8)) }
+            }
         } else {
             VStack(spacing: 12) {
                 Text(loader.error ?? "这一组暂时没有剧集").font(.subheadline).foregroundStyle(.white).multilineTextAlignment(.center)
@@ -325,7 +335,6 @@ private struct ImmersiveFeed: View {
 
     private var banner: (String, String?, () -> Void)? {
         if let error = loader.error { return (error, "重试", { load(false) }) }
-        if loader.isLoading { return ("正在加载更多…", nil, {}) }
         if !loader.hasMore { return ("已经看到最后一部了", "刷新", { load(true) }) }
         return nil
     }
@@ -370,6 +379,13 @@ private struct ImmersivePage: View {
                 Image(systemName: "play.fill").font(.system(size: 54)).foregroundStyle(.white.opacity(0.8))
                     .frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false)
             }
+            if active && !preview.failed && !preview.ended && !preview.paused
+                && (!preview.rendered || preview.buffering) {
+                DelayedLoading {
+                    ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .allowsHitTesting(false)
+                }.id(preview.rendered)
+            }
             if active && preview.holding {
                 HoldSpeedBadge()
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).padding(.top, insets.top + 64)
@@ -401,7 +417,13 @@ private struct ImmersivePage: View {
                 Button { playFull() } label: {
                     ZStack {
                         HStack(spacing: 6) {
-                            if model.openingDramaID == drama.id { ProgressView().tint(.white) } else { Image(systemName: continues ? "forward.end.fill" : "play.fill") }
+                            ZStack {
+                                Image(systemName: continues ? "forward.end.fill" : "play.fill")
+                                    .opacity(model.openingDramaID == drama.id ? 0 : 1)
+                                if model.openingDramaID == drama.id {
+                                    DelayedLoading { ProgressView().tint(.white) }
+                                }
+                            }
                             Text(continues ? "继续播放" : "立即播放").font(.system(size: 15, weight: .semibold))
                             if let next = continueEpisode { Text(verbatim: "· 第 \(next.index) 集").font(.system(size: 14)).foregroundStyle(.white.opacity(0.85)) }
                             else if drama.episodeCount > 0 { Text(verbatim: "· 全 \(drama.episodeCount) 集").font(.system(size: 14)).foregroundStyle(.white.opacity(0.75)) }
@@ -471,7 +493,7 @@ struct DiscoverView: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: model.appearance == .immersive ? 100 : 140), spacing: 12)], spacing: 20) { ForEach(loader.dramas) { drama in NavigationLink { DetailView(drama: drama) } label: { DramaPoster(drama: drama) }.buttonStyle(.plain).onAppear { loader.itemAppeared(drama) { load() } } } }
                 }
                 if loader.dramas.isEmpty && !loader.isLoading && loader.error == nil { EmptyStateView(symbol: "line.3.horizontal.decrease.circle", title: "没有符合条件的剧集", message: "试试减少筛选条件，或切换内容类型。") }
-                LoadMoreView(loader: loader) { load(reset: loader.dramas.isEmpty) }
+                LoadMoreView(loader: loader, delaysLoading: true) { load(reset: loader.dramas.isEmpty) }
             }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)
         }.navigationTitle(model.appearance == .immersive ? "剧场" : "发现")
             .appBackground(model.appearance).tabRoot(model.appearance)
@@ -484,7 +506,7 @@ struct DiscoverView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 23) {
-                    if filtersLoading { ProgressView("正在读取筛选条件…") }
+                    if filtersLoading { DelayedLoading { ProgressView("正在读取筛选条件…") } }
                     if let filtersError { FailureView(message: filtersError) { Task { await loadFilters() } } }
                     ForEach(groups, id: \.id) { group in
                         VStack(alignment: .leading, spacing: 10) {

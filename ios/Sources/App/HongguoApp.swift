@@ -60,7 +60,18 @@ struct RootView: View {
         .environment(\.colorScheme, model.isDark ? .dark : .light)
     }
     @ViewBuilder private var openingOverlay: some View {
-        if model.openingDramaID != nil { ZStack { Color.black.opacity(0.12).ignoresSafeArea(); ProgressView("正在获取选集…").padding(23).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 19)) } }
+        if let dramaID = model.openingDramaID {
+            Color.clear.ignoresSafeArea().contentShape(Rectangle())
+                .overlay {
+                    DelayedLoading {
+                        ZStack {
+                            Color.black.opacity(0.12).ignoresSafeArea()
+                            ProgressView("正在获取选集…").padding(23)
+                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 19))
+                        }
+                    }.id(dramaID)
+                }
+        }
     }
     private var openErrorVisible: Binding<Bool> { Binding(get: { model.openError != nil }, set: { if !$0 { model.openError = nil } }) }
 

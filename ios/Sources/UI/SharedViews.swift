@@ -1,5 +1,29 @@
 import SwiftUI
 
+/// Mount only for the lifetime of one wait. Leaving that state cancels the timer.
+struct DelayedLoading<Content: View>: View {
+    @State private var visible = false
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        Group {
+            if visible {
+                content().transition(.asymmetric(insertion: .opacity, removal: .identity))
+            }
+        }
+        .task {
+            do { try await Task.sleep(for: LoadingPresentation.delay) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.2)) { visible = true }
+        }
+    }
+}
+
+private enum LoadingPresentation {
+    static let delay: Duration = .milliseconds(600)
+}
+
 struct PosterView: View {
     let drama: Drama
     var ratio: CGFloat = 0.72
@@ -93,15 +117,21 @@ struct EmptyStateView: View {
 struct LoadMoreView: View {
     @ObservedObject var loader: CatalogLoader
     /// Retries a failed page; the list requests the others itself while scrolling (`CatalogLoader.itemAppeared`).
+    var delaysLoading = false
     let action: () -> Void
     var body: some View {
         Group {
-            if loader.isLoading { ProgressView("正在寻找好故事…").frame(maxWidth: .infinity).padding(20) }
+            if loader.isLoading {
+                if delaysLoading { DelayedLoading { progress } }
+                else { progress }
+            }
             else if let error = loader.error { FailureView(message: error, retry: action) }
-            else if loader.hasMore { ProgressView().frame(maxWidth: .infinity).padding(20) }
-            else if !loader.dramas.isEmpty { Text("已经看到最后一部了").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(20) }
+            else if loader.hasMore && !delaysLoading { ProgressView().frame(maxWidth: .infinity).padding(20) }
+            else if !loader.hasMore && !loader.dramas.isEmpty { Text("已经看到最后一部了").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(20) }
         }
     }
+
+    private var progress: some View { ProgressView("正在寻找好故事…").frame(maxWidth: .infinity).padding(20) }
 }
 
 struct ChoiceChip: View {
