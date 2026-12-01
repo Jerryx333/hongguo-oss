@@ -345,6 +345,7 @@ private struct ImmersiveFeed: View {
     @State private var releasedAt: TimeInterval?
     private let swipeSettleWindow: TimeInterval = 2
     @State private var visible = false
+    @State private var automaticDestination: String?
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -367,6 +368,7 @@ private struct ImmersiveFeed: View {
                         }.scrollTargetLayout()
                         .background(FeedPanObserver { state in
                             if state == .began {
+                                automaticDestination = nil
                                 preview.warmSwipeCandidates()
                                 fingerDown = true
                                 swipeOrigin = preview.dramaID
@@ -462,7 +464,10 @@ private struct ImmersiveFeed: View {
         let destination = loader.dramas[index].id
         let release = destination != swipeOrigin ? releasedAt.flatMap { SwipeTiming.now - $0 < swipeSettleWindow ? $0 : nil } : nil
         if destination != swipeOrigin { releasedAt = nil }
-        preview.show(loader.dramas, at: index, releasedAt: release)
+        let advancingDrama = automaticDestination == destination && preview.dramaID != destination
+        automaticDestination = nil
+        preview.show(loader.dramas, at: index, releasedAt: release,
+                     autoContinue: feed == HomeFeedStore.recommended, advancingDrama: advancingDrama)
         // A released gesture can still change the page while paging settles.
         if feed == HomeFeedStore.recommended, preview.ended, model.openingDramaID == nil,
            releasedAt.map({ SwipeTiming.now - $0 >= swipeSettleWindow }) ?? true {
@@ -477,6 +482,7 @@ private struct ImmersiveFeed: View {
             releasedAt = nil
             swipeOrigin = nil
             let nextID = loader.dramas[index + 1].id
+            automaticDestination = nextID
             withAnimation(.easeInOut(duration: 0.3)) { current = nextID }
         } else if loader.hasMore, loader.error == nil, !loader.isLoading {
             load(false)

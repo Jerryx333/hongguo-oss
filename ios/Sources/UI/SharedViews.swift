@@ -2,6 +2,8 @@ import SwiftUI
 
 /// Keep this view mounted across changes to the waiting state.
 struct DelayedLoading<Content: View>: View {
+    static var delay: TimeInterval { 0.6 }
+
     let waiting: Bool
     var announcement: String? = "正在加载"
     @State private var shownAt: ContinuousClock.Instant?
@@ -20,7 +22,7 @@ struct DelayedLoading<Content: View>: View {
             do {
                 if waiting {
                     guard shownAt == nil else { return }
-                    try await clock.sleep(for: .milliseconds(600))
+                    try await clock.sleep(for: .seconds(Self.delay))
                     try Task.checkCancellation()
                     withAnimation(.easeIn(duration: 0.2)) { shownAt = clock.now }
                     if let announcement { AccessibilityNotification.Announcement(announcement).post() }

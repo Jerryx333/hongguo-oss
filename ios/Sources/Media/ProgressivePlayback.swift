@@ -24,7 +24,7 @@ final class ProgressivePlayback: @unchecked Sendable {
         do {
             let length = await source.metrics().length
             let server = try LoopbackMediaServer(length: length) { offset, count in
-                try await source.read(at: offset, count: count)
+                try await source.readForPlayback(at: offset, count: count)
             }
             let url = try await server.start()
             return ProgressivePlayback(source: source, server: server, url: url)

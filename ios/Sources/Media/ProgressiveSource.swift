@@ -226,6 +226,18 @@ actor ProgressiveSource {
         let bytes = available.reduce(0) { $0 + min(ProgressiveCache.blockSize, length - $1 * ProgressiveCache.blockSize) }
         return Metrics(length: length, networkBytes: networkBytes, availableBytes: bytes)
     }
+    private(set) var lastNetworkReadFailure: TimeInterval?
+
+    func readForPlayback(at offset: Int, count: Int) async throws -> Data {
+        do { return try await read(at: offset, count: count) }
+        catch {
+            if let media = error as? MediaError, media == .transport || media == .temporaryCDNFailure {
+                lastNetworkReadFailure = ProcessInfo.processInfo.systemUptime
+            }
+            throw error
+        }
+    }
+
     func read(at offset: Int, count: Int, respectPause: Bool = true) async throws -> Data {
         if respectPause { try await waitUntilResumed() }
         guard !closed, let plan, offset >= 0, count >= 0, count <= ProgressiveCache.blockSize,

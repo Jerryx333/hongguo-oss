@@ -46,11 +46,13 @@ struct PlaybackStall: Codable, Identifiable {
     let reason: String
     let duration: TimeInterval
     let action: String
+    var source: String? = nil
 
     var summary: String {
         let seconds = String(format: "%.1f", duration)
         let offset = String(format: "%.1f", position)
-        return "\(time.formatted()) · \(drama) / \(episode) · \(offset) 秒 · \(reason) · 等待 \(seconds) 秒 · \(action)"
+        let label = source.map { "\($0) · " } ?? ""
+        return "\(time.formatted()) · \(label)\(drama) / \(episode) · \(offset) 秒 · \(reason) · 等待 \(seconds) 秒 · \(action)"
     }
 }
 
