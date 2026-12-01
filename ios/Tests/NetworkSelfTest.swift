@@ -33,6 +33,7 @@ import JavaScriptCore
         }
         checkDanmakuLogic()
         try checkPublicEpisodes()
+        try await checkRecommendations(resources: resources)
         let precise = try ProtocolJSON.object(Data(#"{"id":18446744073709551615,"larger":123456789012345678901234567890,"text":"12345678901234567890","fraction":1234567890123456.5,"exponent":1234567890123456e2}"#.utf8))
         precondition(precise["id"] as? String == "18446744073709551615")
         precondition(precise["larger"] as? String == "123456789012345678901234567890")
@@ -581,4 +582,83 @@ import JavaScriptCore
         try await playbackRecoveryChecks(resources: resources)
         print("PASS: 4 original Node signing vectors; exact 20/30-digit IDs; numeric-token parsing; binary/gzip body digest; URL spaces; cancelled query rejects before HTTP.")
     }
+}
+
+private func checkRecommendations(resources: URL) async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let profile = folder.appendingPathComponent("device.json")
+    let identity = RegisteredIdentity(deviceID: "7000000000000011", installID: "7000000000000012",
+                                      cdid: "fixture-cdid", appDeviceCookie: "", openUDID: "fixture-openudid")
+    try JSONEncoder().encode(identity).write(to: profile)
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [RecommendationFixtureProtocol.self]
+    let first = try await DramaAPI(resourceDirectory: resources, configuration: config, profile: profile).recommend()
+    precondition(first.dramas.map(\.id) == ["7000000000000101", "7000000000000102"])
+    precondition(first.dramas.first?.title == "预加载")
+    precondition(first.hasMore && first.nextOffset == 20)
+    let resumed = DramaAPI(resourceDirectory: resources, configuration: config, profile: profile)
+    guard let cursor = first.nextCursor else { throw HGError.message("缺少推荐游标") }
+    let next = try await resumed.recommend(cursor: cursor)
+    precondition(next.dramas.map(\.id) == ["7000000000000103"])
+    precondition(!next.hasMore && next.nextCursor == nil)
+}
+
+private final class RecommendationFixtureProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, request.httpMethod == "GET",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let query = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        guard query["device_id"] == "7000000000000011", query["iid"] == "7000000000000012",
+              query["openudid"] == "fixture-openudid" else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let json: String
+        switch (url.path, query["tab_type"], query["offset"], query["session_id"]) {
+        case ("/reading/bookapi/bookmall/tab/v", "-1", "0", nil):
+            json = """
+            {"code":0,"data":{"tab_item":[{"tab_type":16,"session_id":"preload","client_template":2,"cell_data":[
+              {"cell_id_str":"1234","show_type":1},
+              {"cell_id_str":"5678","show_type":2,"cell_data":[
+                {"video_data":{"series_id":7000000000000101,"video_detail":{"series_title":"预加载"}}}
+              ]}
+            ]}]}}
+            """
+        case ("/reading/bookapi/bookmall/cell/change/v", "16", "0", "preload"):
+            guard query["cell_id"] == "5678", query["show_type"] == "2", query["client_template"] == "2" else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            json = """
+            {"code":0,"data":{"has_more":true,"next_offset":20,"session_id":"continuation","cell_view":
+              {"video_detail":{"video_detail_list":[
+                {"series_id_str":"7000000000000101","series_title":"重复"},
+                {"series_id_str":"7000000000000102","series_title":"首屏追加"}
+              ]}}}}
+            """
+        case ("/reading/bookapi/bookmall/cell/change/v", "16", "20", "continuation"):
+            json = """
+            {"code":0,"data":{"has_more":true,"next_offset":20,"cell_view":{"video_data":[
+              {"series_id":"7000000000000103","title":"第二页"}
+            ]}}}
+            """
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(json.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

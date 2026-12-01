@@ -5,12 +5,23 @@ struct MyView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
     @ObservedObject private var account = AccountService.shared
+    @ObservedObject var home: HomeFeedStore
+
     var body: some View {
         ScrollView {
             VStack(spacing: 20) {
                 TabHeader(title: "我的") { NavigationLink { SettingsView() } label: { HeaderIcon(symbol: "gearshape") }.buttonStyle(.plain).accessibilityLabel("设置").accessibilityIdentifier("my.settings") }
                 NavigationLink { AccountView() } label: { accountCard }.buttonStyle(.plain)
                 HStack(spacing: 14) { stat("本机收藏", count: library.favorites.count, symbol: "star", page: LocalFavoritesView()); stat("本机看过", count: library.history.count, symbol: "clock", page: PlayHistoryView(startLocal: true)) }
+                HStack {
+                    Text("推荐来源").foregroundStyle(model.appearance.ink)
+                    Spacer()
+                    Text(home.recommendationUsesHotFeed ? "已回退热度榜" : "官方推荐")
+                        .foregroundStyle(model.appearance.muted)
+                }
+                .font(.subheadline)
+                .padding(16)
+                .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 21))
                 VStack(spacing: 0) {
                     NavigationLink { PlayHistoryView() } label: { menuRow("播放历史", subtitle: "继续上次看到的地方", symbol: "clock.arrow.circlepath") }
                     Divider().padding(.leading, 55)

@@ -30,12 +30,23 @@ struct DramaDetail: Sendable {
     let episodes: [Episode]
     /// Empty when the platform returns no cast data (also true for the web fallback).
     var cast: [CastMember] = []
+    var topicTags: [String] = []
+}
+
+struct RecommendationCursor: Equatable, Sendable {
+    let deviceID: String
+    let cellID: String
+    var sessionID: String
+    let showType: Int
+    let template: Int
+    var offset: Int = 0
 }
 
 struct DramaPage: Sendable {
     let dramas: [Drama]
     let hasMore: Bool
     let nextOffset: Int
+    var nextCursor: RecommendationCursor? = nil
 }
 
 enum WebEpisodeDuration: Equatable, Sendable {

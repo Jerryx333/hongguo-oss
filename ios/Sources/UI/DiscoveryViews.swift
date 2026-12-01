@@ -4,7 +4,6 @@ import UIKit
 struct HomeView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
-    @ObservedObject private var account = AccountService.shared
     @ObservedObject var loader: CatalogLoader
     let home: HomeFeedStore
     @State private var feed = "guess"
@@ -29,20 +28,18 @@ struct HomeView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task(id: scenePhase) {
             guard scenePhase == .active, loader.dramas.isEmpty, !loader.isLoading else { return }
-            if feed == "guess", model.appearance == .immersive, !account.hasCredentials {
+            if feed == "guess", model.appearance == .immersive {
                 home.load(feed: feed, reset: true, primeIf: { [weak model] in
                     guard let model else { return false }
                     return UIApplication.shared.applicationState == .active
                         && model.appearance == .immersive && model.feedOnScreen
-                        && model.playback == nil && !AccountService.shared.hasCredentials
+                        && model.playback == nil
                 })
             } else {
                 load(reset: true)
             }
         }
         .onChange(of: feed) { _, _ in load(reset: true) }
-        // Login, logout or switching account changes whose feed 猜你喜欢 shows.
-        .onChange(of: account.guessOwner) { _, _ in if feed == "guess" { load(reset: true) } }
     }
 
     private var refreshButton: some View {
@@ -126,10 +123,10 @@ struct HomeView: View {
 }
 
 @MainActor
-final class HomeFeedStore {
+final class HomeFeedStore: ObservableObject {
     let loader = CatalogLoader()
     let preview = FeedPreview()
-    private var guessPager: GuessPager?
+    @Published private(set) var recommendationUsesHotFeed = false
     private var startupPriming = false
 
     func background() {
@@ -139,12 +136,10 @@ final class HomeFeedStore {
 
     static func warmConnections() {
         MediaConnections.warmRecent()
-        AccountService.shared.warmGuessConnection()
         Task { await DramaAPI.shared.warmConnections() }
     }
 
     func load(feed: String, reset: Bool, primeIf: (() -> Bool)? = nil) {
-        let account = AccountService.shared
         if reset {
             startupPriming = primeIf != nil
             preview.stop()
@@ -153,16 +148,18 @@ final class HomeFeedStore {
             loader.load(reset: reset) { try await DramaAPI.shared.home(feed: feed, offset: $0) }
             return
         }
-        let owner = account.guessOwner
-        let restart = reset || guessPager == nil || guessPager?.owner != owner
-        if restart {
-            guessPager = GuessPager(owner: owner, previous: guessPager, history: .shared, historyKey: account.guessHistoryKey) { cursor in
-                try await AccountService.shared.guessBatch(owner: owner, cursor: cursor)
+        loader.loadRecommendation(reset: reset) { [weak self] offset, cursor in
+            let api = DramaAPI.shared
+            let page: DramaPage
+            do {
+                page = try await api.home(feed: feed, offset: offset, cursor: cursor)
+            } catch {
+                let usedHotFeed = await api.recommendationUsesHotFeed
+                if usedHotFeed { self?.recommendationUsesHotFeed = true }
+                throw error
             }
-        }
-        guard let pager = guessPager else { return }
-        loader.load(reset: restart) { [weak self] _ in
-            let page = try await pager.next()
+            let usedHotFeed = await api.recommendationUsesHotFeed
+            if usedHotFeed { self?.recommendationUsesHotFeed = true }
             try Task.checkCancellation()
             if let primeIf, let self, self.startupPriming {
                 self.startupPriming = false

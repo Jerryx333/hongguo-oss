@@ -3,13 +3,14 @@
 // jackotom/hongguo-drama 5febca2, sunnysky123/hongguo-web 79babdf.
 import Foundation
 
-struct RegisteredIdentity: Sendable, Equatable {
+struct RegisteredIdentity: Codable, Sendable, Equatable {
     let deviceID: String
     let installID: String
     let cdid: String
     let appDeviceCookie: String
     /// 注册响应下发的 `klink_egdi`（不透明设备标识）；官方播放 query 会带。可能为空。
     var egdi: String = ""
+    var openUDID: String = ""
     var device: [String: String] {
         var profile = PlaybackRegistration.deviceProfile
         profile["device_id"] = deviceID; profile["iid"] = installID; profile["cdid"] = cdid
@@ -34,11 +35,12 @@ enum PlaybackRegistration {
     /// 激活是尽力而为的旁路请求，超时要比注册短，避免拖慢起播。
     static let activateTimeout: TimeInterval = 3
 
-    static func register(session: URLSession) async throws -> RegisteredIdentity {
+    static func register(session: URLSession, activateDevice: Bool = true) async throws -> RegisteredIdentity {
         try Task.checkCancellation()
         let now = Int64(Date().timeIntervalSince1970 * 1000), cdid = UUID().uuidString.lowercased()
+        let openUDID = HGCrypto.random(8).hexString
         let random = HGCrypto.random(32)
-        let compressed = try HGCrypto.gzip(ProtocolJSON.data(payload(now: now, cdid: cdid)))
+        let compressed = try HGCrypto.gzip(ProtocolJSON.data(payload(now: now, cdid: cdid, openUDID: openUDID)))
         let derived = HGCrypto.sha512(HGCrypto.sha512(random) + salt)
         let encrypted = try HGCrypto.aesCBCEncrypt(HGCrypto.sha512(compressed) + compressed, key: Data(derived.prefix(16)), iv: Data(derived.dropFirst(16).prefix(16)))
         let body = Data(hex: "746305100000")! + random + encrypted
@@ -76,8 +78,8 @@ enum PlaybackRegistration {
         }
         let cookies = cookieList.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
         let identity = RegisteredIdentity(deviceID: deviceID, installID: installID, cdid: cdid, appDeviceCookie: cookies,
-                                          egdi: responseEgdi(object))
-        await activate(identity, session: session)
+                                          egdi: responseEgdi(object), openUDID: openUDID)
+        if activateDevice { await activate(identity, session: session) }
         return identity
     }
 
@@ -106,7 +108,7 @@ enum PlaybackRegistration {
         }
     }
 
-    private static func payload(now: Int64, cdid: String) -> [String: Any] {
+    private static func payload(now: Int64, cdid: String, openUDID: String) -> [String: Any] {
         let header: [String: Any] = [
             "display_name":"红果免费短剧", "update_version_code":73932, "manifest_version_code":73932, "app_version_minor":"7.3.9.32",
             "aid":8662, "channel":"update_64", "package":"com.phoenix.read", "app_version":"7.3.9.32", "version_code":73932,
@@ -115,7 +117,7 @@ enum PlaybackRegistration {
             "cpu_abi":"arm64-v8a", "release_build":"b5e187f", "density_dpi":520, "display_density":"mdpi", "resolution":"1280x2772",
             "language":"zh", "timezone":8, "access":"wifi", "not_request_sender":0, "carrier":"CHINA MOBILE", "mcc_mnc":"46000",
             "rom":"eng.root.20231116.160340", "rom_version":"W528JS release-keys", "cdid":cdid, "sig_hash":"56a962410c494bbaf0b58dba20cae56f",
-            "openudid":HGCrypto.random(8).hexString, "clientudid":UUID().uuidString.lowercased(), "ipv6_list":[String](), "region":"CN",
+            "openudid":openUDID, "clientudid":UUID().uuidString.lowercased(), "ipv6_list":[String](), "region":"CN",
             "tz_name":"Asia/Shanghai", "tz_offset":28800, "sim_region":"cn", "sim_serial_number":[String](), "oaid_may_support":false,
             "req_id":UUID().uuidString.lowercased(), "device_platform":"android", "custom":["account_region_src":"fallback", "account_region":"cn", "host_bit":64, "dragon_device_type":"phone"],
             "pre_installed_channel":"", "apk_first_install_time":now, "is_system_app":0, "sdk_flavor":"china", "guest_mode":0

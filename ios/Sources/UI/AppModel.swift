@@ -189,28 +189,46 @@ final class CatalogLoader: ObservableObject {
     @Published private(set) var hasMore = false
     @Published private(set) var error: String?
     private var offset = 0
+    private var recommendationCursor: RecommendationCursor?
     private var generation = UUID()
     private var task: Task<Void, Never>?
     private var preloadedCovers = Set<String>()
 
     func load(reset: Bool = false, fetch: @escaping (Int) async throws -> DramaPage) {
+        loadPage(reset: reset) { offset, _ in try await fetch(offset) }
+    }
+
+    func loadRecommendation(reset: Bool, fetch: @escaping (Int, RecommendationCursor?) async throws -> DramaPage) {
+        loadPage(reset: reset, fetch: fetch)
+    }
+
+    private func loadPage(reset: Bool, fetch: @escaping (Int, RecommendationCursor?) async throws -> DramaPage) {
         if isLoading && !reset { return }
         if !reset && !dramas.isEmpty && !hasMore { return }
         task?.cancel()
         let ticket = UUID(); generation = ticket
         let requestedOffset = reset ? 0 : offset
-        if reset { dramas = []; offset = 0; hasMore = false; preloadedCovers = [] }
+        let requestedCursor = reset ? nil : recommendationCursor
+        if reset { dramas = []; offset = 0; recommendationCursor = nil; hasMore = false; preloadedCovers = [] }
         isLoading = true; error = nil
         task = Task { [weak self] in
             do {
-                let page = try await fetch(requestedOffset)
+                let page = try await fetch(requestedOffset, requestedCursor)
                 try Task.checkCancellation()
                 guard let self, self.generation == ticket else { return }
                 var existing = Set(self.dramas.map(\.id))
                 let fresh = page.dramas.filter { existing.insert($0.id).inserted }
                 self.dramas += fresh
-                self.hasMore = page.hasMore && !fresh.isEmpty && page.nextOffset > requestedOffset
+                if page.nextCursor != nil {
+                    self.hasMore = page.hasMore
+                } else if requestedCursor != nil {
+                    // 回退热度榜时，偏移量从零开始，已有推荐内容继续留在屏上。
+                    self.hasMore = page.hasMore && page.nextOffset > 0
+                } else {
+                    self.hasMore = page.hasMore && !fresh.isEmpty && page.nextOffset > requestedOffset
+                }
                 self.offset = page.nextOffset
+                self.recommendationCursor = page.nextCursor
                 self.isLoading = false
             } catch is CancellationError { }
             catch {

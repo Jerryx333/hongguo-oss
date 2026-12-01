@@ -67,7 +67,7 @@ struct RootView: View {
             stack { HomeView(loader: model.home.loader, home: model.home) }.tabItem { Label("首页", systemImage: "house") }.tag(0)
             stack { DiscoverView() }.tabItem { Label(immersive ? "剧场" : "发现", systemImage: "safari") }.tag(1)
             stack { LibraryView() }.tabItem { Label(immersive ? "追剧" : "片单", systemImage: "rectangle.stack") }.tag(2)
-            stack { MyView() }.tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(3)
+            stack { MyView(home: model.home) }.tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(3)
         }
         .tint(model.appearance.accent)
         .toolbarBackground(model.appearance.background, for: .tabBar)
