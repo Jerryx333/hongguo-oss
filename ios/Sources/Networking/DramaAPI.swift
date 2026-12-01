@@ -55,7 +55,12 @@ actor DramaAPI {
         deviceID = String(1_000_000_000_000_000 + value % 9_000_000_000_000_000)
     }
 
-    func home(feed: String, offset: Int, cursor: RecommendationCursor? = nil) async throws -> DramaPage {
+    enum RecommendationStage: Sendable { case profile, registration, tab, change }
+    typealias RecommendationTiming = @MainActor @Sendable (RecommendationStage, TimeInterval) -> Void
+    typealias RecommendationPreload = @MainActor @Sendable ([Drama]) -> Void
+
+    func home(feed: String, offset: Int, cursor: RecommendationCursor? = nil,
+              timing: RecommendationTiming? = nil, onPreload: RecommendationPreload? = nil) async throws -> DramaPage {
         switch feed {
         case "comic": return try await rank(offset: offset)
         case "latest": return try await browse(genre: "short_play", filters: ["sort":"online_time"], offset: offset)
@@ -63,7 +68,7 @@ actor DramaAPI {
         default:
             if !recommendationUsesHotFeed {
                 do {
-                    let page = try await recommend(cursor: cursor)
+                    let page = try await recommend(cursor: cursor, timing: timing, onPreload: onPreload)
                     try Task.checkCancellation()
                     if !recommendationUsesHotFeed && !page.dramas.isEmpty { return page }
                 } catch {
@@ -76,8 +81,9 @@ actor DramaAPI {
         }
     }
 
-    func recommend(cursor: RecommendationCursor? = nil) async throws -> DramaPage {
-        let identity = try await persistentRecommendationIdentity()
+    func recommend(cursor: RecommendationCursor? = nil, timing: RecommendationTiming? = nil,
+                   onPreload: RecommendationPreload? = nil) async throws -> DramaPage {
+        let identity = try await persistentRecommendationIdentity(timing: timing)
         if let cursor {
             guard cursor.deviceID == identity.deviceID else { throw HGError.message("推荐游标属于另一设备") }
             return try await recommendationChange(cursor, identity: identity, preload: [])
@@ -87,14 +93,16 @@ actor DramaAPI {
         let data = try await recommendationRead("tab", identity: identity, query: [
             ["tab_type", "-1"], ["offset", "0"], ["client_req_type", "3"],
             ["bottom_tab_type", "7"], ["bottom_tab_type_list", "7,0,1,2,3,4"]
-        ])
+        ], stage: .tab, timing: timing)
         if data.isEmpty { return Self.recommendationPage([], next: nil) }
         let tabs = ProtocolJSON.array(data["tab_item"]).map(ProtocolJSON.dictionary)
         guard let tab = tabs.first(where: { ProtocolJSON.integer($0["tab_type"]) == 16 }) else {
             throw HGError.message("书城未返回推荐标签页")
         }
         let cells = ProtocolJSON.array(tab["cell_data"]).map(ProtocolJSON.dictionary)
-        let preload = cells.flatMap(recommendationDramas)
+        let preload = Self.recommendationPage(cells.flatMap(recommendationDramas), next: nil).dramas
+        try Task.checkCancellation()
+        if !preload.isEmpty { await onPreload?(preload) }
         let sessionID = ProtocolJSON.text(tab["session_id"])
         let eligible = cells.filter {
             ProtocolJSON.identifier($0["cell_id_str"]) != nil && ProtocolJSON.integer($0["show_type"]) > 0
@@ -105,21 +113,27 @@ actor DramaAPI {
             let next = RecommendationCursor(deviceID: identity.deviceID, cellID: cellID, sessionID: sessionID,
                                             showType: ProtocolJSON.integer(cell["show_type"]),
                                             template: ProtocolJSON.integer(tab["client_template"]))
-            return try await recommendationChange(next, identity: identity, preload: preload)
+            do {
+                return try await recommendationChange(next, identity: identity, preload: preload, timing: timing)
+            } catch {
+                try Task.checkCancellation()
+                if onPreload != nil, !preload.isEmpty { return Self.recommendationPage(preload, next: next) }
+                throw error
+            }
         }
         guard !preload.isEmpty else { throw HGError.message("书城推荐未返回剧集") }
         return Self.recommendationPage(preload, next: nil)
     }
 
     private func recommendationChange(_ cursor: RecommendationCursor, identity: RegisteredIdentity,
-                                      preload: [Drama]) async throws -> DramaPage {
+                                      preload: [Drama], timing: RecommendationTiming? = nil) async throws -> DramaPage {
         var query = [["cell_id", cursor.cellID], ["offset", String(cursor.offset)], ["limit", "20"],
                      ["change_type", "0"], ["tab_type", "16"], ["show_type", String(cursor.showType)],
                      ["client_req_type", "2"], ["session_id", cursor.sessionID]]
         if cursor.template > 0 { query.append(["client_template", String(cursor.template)]) }
-        let data = try await recommendationRead("cell/change", identity: identity, query: query)
+        let data = try await recommendationRead("cell/change", identity: identity, query: query, stage: .change, timing: timing)
         let dramas = recommendationDramas(ProtocolJSON.dictionary(data["cell_view"]))
-        guard !dramas.isEmpty else { return Self.recommendationPage([], next: nil) }
+        guard !dramas.isEmpty else { return Self.recommendationPage(preload, next: nil) }
         let offset = ProtocolJSON.integer(data["next_offset"])
         var next = cursor
         next.offset = offset
@@ -146,7 +160,8 @@ actor DramaAPI {
                 "title": firstText(detail["series_title"], row["title"]),
                 "cover": firstText(detail["series_cover"], row["cover"]),
                 "series_intro": detail["series_intro"] ?? "",
-                "episode_cnt": detail["episode_cnt"] ?? ProtocolJSON.array(detail["video_list"]).count
+                "episode_cnt": detail["episode_cnt"] ?? ProtocolJSON.array(detail["video_list"]).count,
+                "video_list": detail["video_list"] ?? row["video_list"] ?? []
             ]
             return parseDrama(fields)
         }
@@ -158,8 +173,21 @@ actor DramaAPI {
             + ProtocolJSON.array(cell["cell_data"]).flatMap { recommendationDramas(ProtocolJSON.dictionary($0)) }
     }
 
-    private func recommendationRead(_ route: String, identity: RegisteredIdentity,
-                                    query: [[String]]) async throws -> [String: Any] {
+    private func recommendationRead(_ route: String, identity: RegisteredIdentity, query: [[String]],
+                                    stage: RecommendationStage, timing: RecommendationTiming?) async throws -> [String: Any] {
+        let started = ProcessInfo.processInfo.systemUptime
+        do {
+            let data = try await fetchRecommendation(route, identity: identity, query: query)
+            await timing?(stage, ProcessInfo.processInfo.systemUptime - started)
+            return data
+        } catch {
+            await timing?(stage, ProcessInfo.processInfo.systemUptime - started)
+            throw error
+        }
+    }
+
+    private func fetchRecommendation(_ route: String, identity: RegisteredIdentity,
+                                     query: [[String]]) async throws -> [String: Any] {
         let device = Self.playbackDevice(identity)
         var pairs = Self.playbackQuery(device).filter { $0[0] != "cdid" }
         pairs.insert(["cdid", identity.cdid], at: 6)
@@ -181,10 +209,13 @@ actor DramaAPI {
         return data
     }
 
-    private func persistentRecommendationIdentity() async throws -> RegisteredIdentity {
+    private func persistentRecommendationIdentity(timing: RecommendationTiming?) async throws -> RegisteredIdentity {
+        let started = ProcessInfo.processInfo.systemUptime
         try Task.checkCancellation()
         if let identity = recommendationIdentity { return identity }
-        if let registration = recommendationRegistration { return try await registration.value }
+        if let registration = recommendationRegistration {
+            return try await timedRecommendationRegistration(registration, timing: timing)
+        }
         do {
             let identity = try JSONDecoder().decode(RegisteredIdentity.self, from: Data(contentsOf: recommendationProfile))
             guard ProtocolJSON.identifier(identity.deviceID) != nil, ProtocolJSON.identifier(identity.installID) != nil,
@@ -192,10 +223,15 @@ actor DramaAPI {
                 throw HGError.message("书城推荐设备档案无效")
             }
             recommendationIdentity = identity
+            await timing?(.profile, ProcessInfo.processInfo.systemUptime - started)
             return identity
         } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
             // Only a missing file starts registration. A corrupt profile must not silently change devices.
+        } catch {
+            await timing?(.profile, ProcessInfo.processInfo.systemUptime - started)
+            throw error
         }
+        let registrationStarted = ProcessInfo.processInfo.systemUptime
         let registration = Task { [session, recommendationProfile] in
             let identity = try await PlaybackRegistration.register(session: session, activateDevice: true)
             try FileManager.default.createDirectory(at: recommendationProfile.deletingLastPathComponent(),
@@ -205,9 +241,18 @@ actor DramaAPI {
         }
         recommendationRegistration = registration
         defer { recommendationRegistration = nil }
-        let identity = try await registration.value
+        await timing?(.profile, registrationStarted - started)
+        let identity = try await timedRecommendationRegistration(registration, started: registrationStarted, timing: timing)
         recommendationIdentity = identity
         return identity
+    }
+
+    private func timedRecommendationRegistration(_ registration: Task<RegisteredIdentity, Error>,
+                                                  started: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                                                  timing: RecommendationTiming?) async throws -> RegisteredIdentity {
+        let result = await registration.result
+        await timing?(.registration, ProcessInfo.processInfo.systemUptime - started)
+        return try result.get()
     }
 
     func browse(genre: String, filters: [String: String], offset: Int) async throws -> DramaPage {
@@ -678,7 +723,7 @@ actor DramaAPI {
             return (nil, false)
         }
         do {
-            let identity = try await persistentRecommendationIdentity()
+            let identity = try await persistentRecommendationIdentity(timing: nil)
             try Task.checkCancellation()
             guard ProcessInfo.processInfo.systemUptime >= persistentPlaybackRetryAt else { return (nil, false) }
             // Leave the rest of the lookup budget for the existing temporary-device routes.
@@ -1244,8 +1289,12 @@ actor DramaAPI {
         guard let id = ProtocolJSON.identifier(row["series_id"] ?? row["book_id"]) else { return nil }
         let title = stripHTML(firstText(row["title"],row["series_title"],row["book_name"]))
         guard !title.isEmpty else { return nil }
+        let firstEpisodeID = ProtocolJSON.array(row["video_list"]).lazy.map(ProtocolJSON.dictionary)
+            .first(where: { ProtocolJSON.integer($0["vid_index"]) == 1 })
+            .flatMap { ProtocolJSON.identifier($0["vid"]) }
         return Drama(id: id, title: title, coverURL: cleanURL(firstText(row["cover"],row["series_cover"],row["thumb_url"])),
-            summary: stripHTML(firstText(row["video_desc"],row["series_intro"],row["abstract"])), episodeCount: ProtocolJSON.integer(row["episode_cnt"] ?? row["episode_count"]))
+            summary: stripHTML(firstText(row["video_desc"],row["series_intro"],row["abstract"])),
+            episodeCount: ProtocolJSON.integer(row["episode_cnt"] ?? row["episode_count"]), firstEpisodeID: firstEpisodeID)
     }
     private func parseSearch(_ cell: [String: Any]) -> Drama? {
         let vd = ProtocolJSON.dictionary(cell["video_detail"]), value = cell["video_data"]

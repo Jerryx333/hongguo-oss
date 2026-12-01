@@ -121,7 +121,12 @@ final class AppModel: ObservableObject {
 
     init() {
         let defaults = UserDefaults.standard
-        theme = AppTheme(rawValue: defaults.string(forKey: "theme") ?? "warm") ?? .warm
+        let immersiveMigrationKey = "theme.migratedToImmersive.v1"
+        if !defaults.bool(forKey: immersiveMigrationKey) {
+            defaults.set(AppTheme.immersive.rawValue, forKey: "theme")
+            defaults.set(true, forKey: immersiveMigrationKey)
+        }
+        theme = defaults.string(forKey: "theme").flatMap(AppTheme.init(rawValue:)) ?? .immersive
         // The old switch 深色模式时自动切换 meant following the system.
         appearanceMode = defaults.string(forKey: "appearanceMode").flatMap(AppearanceMode.init) ?? (defaults.bool(forKey: "followSystemDark") ? .system : nil)
         autoNext = defaults.object(forKey: "autoNext") as? Bool ?? true
@@ -198,34 +203,40 @@ final class CatalogLoader: ObservableObject {
         loadPage(reset: reset) { offset, _ in try await fetch(offset) }
     }
 
-    func loadRecommendation(reset: Bool, fetch: @escaping (Int, RecommendationCursor?) async throws -> DramaPage) {
-        loadPage(reset: reset, fetch: fetch)
+    func loadRecommendation(reset: Bool, seed: [Drama] = [], fetch: @escaping (Int, RecommendationCursor?) async throws -> DramaPage) {
+        loadPage(reset: reset, seed: seed, fetch: fetch)
     }
 
-    private func loadPage(reset: Bool, fetch: @escaping (Int, RecommendationCursor?) async throws -> DramaPage) {
+    @discardableResult
+    func append(_ page: [Drama]) -> Bool {
+        var existing = Set(dramas.map(\.id))
+        let fresh = page.filter { existing.insert($0.id).inserted }
+        if !fresh.isEmpty { dramas += fresh }
+        return !fresh.isEmpty
+    }
+
+    private func loadPage(reset: Bool, seed: [Drama] = [], fetch: @escaping (Int, RecommendationCursor?) async throws -> DramaPage) {
         if isLoading && !reset { return }
         if !reset && !dramas.isEmpty && !hasMore { return }
         task?.cancel()
         let ticket = UUID(); generation = ticket
         let requestedOffset = reset ? 0 : offset
         let requestedCursor = reset ? nil : recommendationCursor
-        if reset { dramas = []; offset = 0; recommendationCursor = nil; hasMore = false; preloadedCovers = [] }
+        if reset { dramas = seed; offset = 0; recommendationCursor = nil; hasMore = false; preloadedCovers = [] }
         isLoading = true; error = nil
         task = Task { [weak self] in
             do {
                 let page = try await fetch(requestedOffset, requestedCursor)
                 try Task.checkCancellation()
                 guard let self, self.generation == ticket else { return }
-                var existing = Set(self.dramas.map(\.id))
-                let fresh = page.dramas.filter { existing.insert($0.id).inserted }
-                self.dramas += fresh
+                let added = self.append(page.dramas)
                 if page.nextCursor != nil {
                     self.hasMore = page.hasMore
                 } else if requestedCursor != nil {
                     // 回退热度榜时，偏移量从零开始，已有推荐内容继续留在屏上。
                     self.hasMore = page.hasMore && page.nextOffset > 0
                 } else {
-                    self.hasMore = page.hasMore && !fresh.isEmpty && page.nextOffset > requestedOffset
+                    self.hasMore = page.hasMore && (added || !seed.isEmpty) && page.nextOffset > requestedOffset
                 }
                 self.offset = page.nextOffset
                 self.recommendationCursor = page.nextCursor

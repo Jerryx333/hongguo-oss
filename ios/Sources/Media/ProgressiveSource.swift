@@ -167,6 +167,11 @@ actor ProgressiveSource {
         report()
     }
 
+    func cacheStartupPrefix() async throws {
+        // initialize already verified and stored block zero.
+        if blockCount > 1 { _ = try await block(1) }
+    }
+
     func prefetchEpisodePrefix() async throws {
         guard let media = firstMediaRange else { return }
         let size = ProgressiveCache.blockSize

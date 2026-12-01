@@ -8,6 +8,10 @@ struct SwipeTiming: Codable, Identifiable, Sendable {
     var mode = "cold"
     var frameMS: Int?
     var playingMS: Int?
+    var profileMS: Int?
+    var registrationMS: Int?
+    var recommendTabMS: Int?
+    var recommendChangeMS: Int?
     var detailMS: Int?
     var addressMS: Int?
     var routeMS: Int?
@@ -27,11 +31,18 @@ struct SwipeTiming: Codable, Identifiable, Sendable {
     }
     static func text(_ value: Int?) -> String { value.map { "\($0) ms" } ?? "—" }
 
-    var summary: String { "\(kind) · \(mode) · 首帧 \(Self.text(frameMS)) · 播放 \(Self.text(playingMS))" }
+    var summary: String {
+        let label = kind == "launch" ? "冷启动（launch）" : kind
+        return "\(label) · \(mode) · 首帧 \(Self.text(frameMS)) · 播放 \(Self.text(playingMS))"
+    }
     var handoffSummary: String? {
         guard let takeover else { return nil }
         let bytes = readyBytes.map { "\($0.formatted()) B" } ?? "—"
         return "接管 \(takeover) · 等待后台 \(Self.text(handoffWaitMS)) · 已就绪 \(bytes)"
+    }
+    var recommendationSummary: String? {
+        guard kind == "launch" else { return nil }
+        return "设备档案 \(Self.text(profileMS)) · 注册 \(Self.text(registrationMS)) · 推荐 tab \(Self.text(recommendTabMS)) · cell/change \(Self.text(recommendChangeMS))"
     }
     var stages: String {
         let connection = reusedConnection.map { $0 ? " · 连接复用" : " · 新连接" } ?? ""
@@ -89,6 +100,7 @@ final class SwipeTimingStore: ObservableObject {
 final class SwipeMeasurement {
     private let started: TimeInterval
     private var entry: SwipeTiming
+    var isLaunch: Bool { entry.kind == "launch" }
 
     init(kind: String, started: TimeInterval = SwipeTiming.now) {
         self.started = started
@@ -109,6 +121,17 @@ final class SwipeMeasurement {
             entry.networkProtocol = media.networkProtocol
             entry.reusedConnection = media.reusedConnection
         }
+    }
+
+    func recommendation(_ stage: DramaAPI.RecommendationStage, elapsed: TimeInterval) {
+        let ms = SwipeTiming.ms(elapsed)
+        switch stage {
+        case .profile: entry.profileMS = ms
+        case .registration: entry.registrationMS = ms
+        case .tab: entry.recommendTabMS = ms
+        case .change: entry.recommendChangeMS = ms
+        }
+        if entry.frameMS != nil || entry.playingMS != nil { publish() }
     }
 
     func frame(at time: TimeInterval = SwipeTiming.now) {
@@ -148,12 +171,13 @@ struct SwipeTimingView: View {
     var body: some View {
         List {
             Section {
-                Text(statistics("首帧", store.entries.compactMap(\.frameMS)))
-                Text(statistics("开始播放", store.entries.compactMap(\.playingMS)))
+                let swipes = store.entries.filter { $0.kind != "launch" }
+                Text(statistics("划动首帧", swipes.compactMap(\.frameMS)))
+                Text(statistics("划动开始播放", swipes.compactMap(\.playingMS)))
                 Toggle("在播放页显示最近一次耗时", isOn: $showOverlay)
                 Button("复制最近记录") {
                     UIPasteboard.general.string = store.entries.map {
-                        ["\($0.date.formatted()) · \($0.summary)", $0.handoffSummary, $0.stages]
+                        ["\($0.date.formatted()) · \($0.summary)", $0.recommendationSummary, $0.handoffSummary, $0.stages]
                             .compactMap { $0 }.joined(separator: "\n")
                     }.joined(separator: "\n\n")
                 }.disabled(store.entries.isEmpty)
@@ -164,6 +188,7 @@ struct SwipeTimingView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(entry.summary)
                         if let handoff = entry.handoffSummary { Text(handoff) }
+                        if let recommendation = entry.recommendationSummary { Text(recommendation).foregroundStyle(.secondary) }
                         Text(entry.stages).foregroundStyle(.secondary)
                         Text(entry.date.formatted()).foregroundStyle(.secondary)
                     }.font(.footnote)

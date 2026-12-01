@@ -7,6 +7,7 @@ struct Drama: Identifiable, Codable, Hashable, Sendable {
     let coverURL: String
     let summary: String
     let episodeCount: Int
+    var firstEpisodeID: String? = nil
 }
 
 struct Episode: Identifiable, Codable, Hashable, Sendable {

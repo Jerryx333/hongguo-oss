@@ -6,9 +6,8 @@ final class HongguoQATests: XCTestCase {
     func testV5PlaybackAndEpisodeSwitching() throws {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
-        app.launchArguments = ["-theme", "immersive", "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO"]
+        app.launchArguments = ["-theme", "immersive", "-theme.migratedToImmersive.v1", "YES", "-updates.checkOnLaunch", "NO"]
         app.launch()
-        if app.buttons["开始发现好故事"].waitForExistence(timeout: 5) { app.buttons["开始发现好故事"].tap() }
         XCTAssertTrue(app.tabBars.buttons["剧场"].waitForExistence(timeout: 15))
         app.tabBars.buttons["剧场"].tap()
         XCTAssertTrue(app.buttons["搜索短剧"].waitForExistence(timeout: 15))
@@ -43,7 +42,7 @@ final class HongguoQATests: XCTestCase {
                 .allElementsBoundByIndex.map { String($0.identifier.dropFirst(prefix.count)) })
         }
         for (theme, prefix) in [("warm", "home.featured."), ("cards", "home.ranking.")] {
-            app.launchArguments = ["-theme", theme, "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO"]
+            app.launchArguments = ["-theme", theme, "-theme.migratedToImmersive.v1", "YES", "-updates.checkOnLaunch", "NO"]
             app.launch()
             XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", prefix)).firstMatch.waitForExistence(timeout: 60))
             let featuredIDs = ids(prefix)
@@ -59,7 +58,6 @@ final class HongguoQATests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
         app.launch()
-        if app.buttons["开始发现好故事"].waitForExistence(timeout: 10) { app.buttons["开始发现好故事"].tap() }
         XCTAssertTrue(app.tabBars.buttons["我的"].waitForExistence(timeout: 10))
         app.tabBars.buttons["我的"].tap()
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "下载新版本与全能签在线源")).firstMatch.tap()
@@ -83,13 +81,13 @@ final class HongguoQATests: XCTestCase {
     func testRealNavigationAndPlayback() throws {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
+        app.launchArguments = ["-theme.migratedToImmersive.v1", "NO"]
         app.launch()
-        if app.buttons["开始发现好故事"].waitForExistence(timeout: 10) {
-            capture("01-theme-welcome"); app.buttons["开始发现好故事"].tap()
-        }
         XCTAssertTrue(app.tabBars.buttons["首页"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["推荐"].isSelected)
+        XCTAssertFalse(app.buttons["开始发现好故事"].exists)
         capture("02-home")
-        app.tabBars.buttons["片单"].tap()
+        app.tabBars.buttons["追剧"].tap()
         XCTAssertTrue(app.staticTexts["从一部好剧开始"].waitForExistence(timeout: 5))
         capture("03-library-empty")
         app.tabBars.buttons["我的"].tap(); capture("04-my")

@@ -8,13 +8,18 @@ struct HongguoApp: App {
     @StateObject private var library = LibraryStore.shared
     /// The default cache is small; covers are preloaded into it, and are about 50 KB each.
     init() {
+        let launch = SwipeMeasurement(kind: "launch")
         URLCache.shared = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 200 * 1024 * 1024)
         let appModel = AppModel()
         _model = StateObject(wrappedValue: appModel)
         #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("-debug.loadingDelayDemo") { return }
         #endif
-        HomeFeedStore.warmConnections()
+        if appModel.theme == .immersive {
+            appModel.home.load(feed: HomeFeedStore.recommended, reset: true, launch: launch)
+        } else {
+            HomeFeedStore.warmConnections()
+        }
     }
     var body: some Scene {
         WindowGroup {
@@ -22,32 +27,29 @@ struct HongguoApp: App {
             if ProcessInfo.processInfo.arguments.contains("-debug.loadingDelayDemo") {
                 LoadingDelayDemo()
             } else {
-                RootView().environmentObject(model).environmentObject(library)
+                RootView(home: model.home).environmentObject(model).environmentObject(library)
             }
             #else
-            RootView().environmentObject(model).environmentObject(library)
+            RootView(home: model.home).environmentObject(model).environmentObject(library)
             #endif
         }
     }
 }
 
 struct RootView: View {
+    @ObservedObject var home: HomeFeedStore
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
     @Environment(\.colorScheme) private var systemScheme
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("hasChosenTheme") private var hasChosenTheme = false
-    @State private var welcomeVisible = false
-    @State private var pendingTheme = AppTheme.warm
 
     var body: some View {
         tabs
         .fullScreenCover(item: $model.playback) { request in PlayerScreen(request: request, model: model).environmentObject(library) }
         .overlay { openingOverlay }
         .alert("暂时无法播放", isPresented: openErrorVisible) { Button("好") { model.openError = nil } } message: { Text(model.openError ?? "") }
-        .sheet(isPresented: $welcomeVisible, onDismiss: { hasChosenTheme = true }) { themeWelcome }
         .onChange(of: model.windowStyle) { _, _ in model.applyWindowStyle() }
-        .onAppear { model.startAppearanceTracking(); if !hasChosenTheme { pendingTheme = model.theme; welcomeVisible = true } }
+        .onAppear { model.startAppearanceTracking() }
         .onChange(of: systemScheme) { _, _ in model.refreshSystemAppearance() }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { library.flush() }
@@ -55,9 +57,18 @@ struct RootView: View {
                 model.home.background()
                 SwipeTimingStore.shared.flush()
             }
-            if phase == .active { model.startAppearanceTracking(); AccountService.shared.resumePendingUploads() }
+            if phase == .active {
+                model.startAppearanceTracking()
+                model.home.becameActive()
+                if !home.launchPending { AccountService.shared.resumePendingUploads() }
+            }
         }
-        .task { if AccountService.shared.hasCredentials { await AccountService.shared.verify() } }
+        .onChange(of: model.tab) { _, tab in if tab != 0 { model.home.finishLaunch() } }
+        .task(id: home.launchPending) {
+            guard !home.launchPending, scenePhase != .background else { return }
+            AccountService.shared.resumePendingUploads()
+            if AccountService.shared.hasCredentials { await AccountService.shared.verify() }
+        }
     }
 
     // Kept out of `body`: the release runner's compiler times out type-checking long inline modifier chains.
@@ -94,11 +105,5 @@ struct RootView: View {
 
     private func stack<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         NavigationStack { content().navigationDestination(for: Drama.self) { DetailView(drama: $0) } }
-    }
-
-    private var themeWelcome: some View {
-        NavigationStack {
-            ScrollView { VStack(alignment: .leading, spacing: 18) { Text("选择喜欢的界面风格").font(.title2.bold()).foregroundStyle(model.appearance.ink); Text("三种风格，同样精彩。之后可在「我的 › 设置 › 主题样式」随时切换。").font(.subheadline).foregroundStyle(model.appearance.muted); ForEach(AppTheme.allCases) { theme in Button { pendingTheme = theme } label: { ThemePreview(theme: theme, selected: pendingTheme == theme) }.buttonStyle(.plain) }; Button { model.theme = pendingTheme; hasChosenTheme = true; welcomeVisible = false } label: { Text("开始发现好故事").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8) }.buttonStyle(.borderedProminent).tint(model.appearance.accent); Button("暂不选择，保持当前风格") { hasChosenTheme = true; welcomeVisible = false }.font(.caption).frame(maxWidth: .infinity).foregroundStyle(model.appearance.muted) }.padding(22) }.background(model.appearance.background).toolbar { ToolbarItem(placement: .confirmationAction) { Button("稍后") { hasChosenTheme = true; welcomeVisible = false } } }
-        }.presentationDragIndicator(.visible)
     }
 }

@@ -42,6 +42,14 @@ final class FeedPreview: ObservableObject {
     @Published private(set) var failed = false
     @Published private(set) var holding = false
     private(set) var detail: DramaDetail?
+    private(set) var episodeOffset = 0
+    var episode: Episode? { episode(at: episodeOffset) }
+    var nextEpisode: Episode? { episode(at: episodeOffset + 1) }
+
+    private func episode(at offset: Int) -> Episode? {
+        guard let episodes = detail?.episodes, episodes.indices.contains(offset) else { return nil }
+        return episodes[offset]
+    }
     private struct Address {
         let detail: DramaDetail
         let episodeID: String
@@ -113,16 +121,28 @@ final class FeedPreview: ObservableObject {
     private var priming = false
     private var suspended = false
     private var measurement: SwipeMeasurement?
+    private var launchMeasurement: SwipeMeasurement?
+    var onFirstFrame: ((String) -> Void)?
+    var onFirstEpisode: ((String, String) -> Void)?
+
+    func prefixCandidate(for id: String) -> (track: VideoTrack, episodeID: String)? {
+        guard let address = retained[id]?.address ?? addresses[id],
+              let expiry = address.track.playbackExpiry, expiry > Date() else { return nil }
+        // A prepared progressive preview already writes its first four blocks through ProgressiveCache.
+        if retained[id] != nil { return nil }
+        return (address.track, address.episodeID)
+    }
     private var dataRetries: [String: (failures: Int, nextAttemptAt: ContinuousClock.Instant)] = [:]
 
-    func prime(_ dramas: [Drama]) {
-        guard dramaID == nil, !suspended else {
-            feedLog.info("prime skipped: current page selected or suspended")
+    func prime(_ dramas: [Drama], launch: SwipeMeasurement) {
+        guard dramaID == nil, !dramas.isEmpty else {
+            feedLog.info("prime skipped: current page selected or empty page")
             return
         }
         feedLog.info("prime count=\(dramas.count)")
         priming = true
-        upcoming = Array(dramas.prefix(5))
+        launchMeasurement = launch
+        upcoming = Array(dramas.prefix(1))
         pump()
     }
 
@@ -208,12 +228,14 @@ final class FeedPreview: ObservableObject {
             let oldID = dramaID
             let old = detach()
             measurement = releasedAt.map { SwipeMeasurement(kind: "推荐划动", started: $0) }
-            if let oldID, oldID == previousID, let old, !old.ended,
+                ?? (index == 0 ? launchMeasurement : nil)
+            launchMeasurement = nil
+            if let oldID, oldID == previousID, let old, episodeOffset == 0, !old.ended,
                old.player?.currentItem?.status == .readyToPlay {
                 old.prerolled = rendered
                 feedLog.info("retained write id=\(oldID, privacy: .public) reason=previous-page")
                 retained[oldID] = old
-            } else if let oldID, window.contains(oldID), let old, !failed {
+            } else if let oldID, window.contains(oldID), let old, episodeOffset == 0, !failed {
                 old.releasePlayer()
                 feedLog.info("retained write id=\(oldID, privacy: .public) reason=previous-page")
                 retained[oldID] = old
@@ -222,6 +244,7 @@ final class FeedPreview: ObservableObject {
             foregroundLoading = true
             lastForegroundMiss = 0
             dramaID = drama.id
+            episodeOffset = 0
             detail = nil
             rendered = false
             paused = false
@@ -231,9 +254,21 @@ final class FeedPreview: ObservableObject {
             if Self.probeEnabled { probeFrame = nil; probePlaying = nil; probeMode = "pending" }
             play(drama)
         }
-        if currentEntry == nil, addressTasks.count < 2, addresses[drama.id] == nil, retained[drama.id] == nil,
+        if episodeOffset == 0, currentEntry == nil, addressTasks.count < 2, addresses[drama.id] == nil, retained[drama.id] == nil,
            addressTasks[drama.id] == nil, !skipped.contains(drama.id) { _ = startAddress(drama) }
         pump()
+    }
+
+    func playNextEpisode(_ drama: Drama) {
+        guard dramaID == drama.id, ended, nextEpisode != nil else { return }
+        detach()?.close()
+        episodeOffset += 1
+        measurement = nil
+        rendered = false
+        paused = false
+        ended = false
+        lastForegroundMiss = 0
+        play(drama)
     }
 
     func play(_ drama: Drama, retry: Bool = true) {
@@ -247,13 +282,16 @@ final class FeedPreview: ObservableObject {
         ticket = token
         task?.cancel()
         failed = false
-        let availableAtSelection = retained[drama.id] != nil
+        let continuation: (DramaDetail, Episode)?
+        if episodeOffset > 0, let detail, let episode { continuation = (detail, episode) }
+        else { continuation = nil }
+        let availableAtSelection = continuation == nil && retained[drama.id] != nil
+        foregroundLoading = true
         task = Task { [weak self] in
             do {
                 try Task.checkCancellation()
                 guard let self, self.ticket == token else { return }
-                self.foregroundLoading = true
-                if self.addressTasks.count < 2, self.addresses[drama.id] == nil && self.addressTasks[drama.id] == nil {
+                if continuation == nil, self.addressTasks.count < 2, self.addresses[drama.id] == nil && self.addressTasks[drama.id] == nil {
                     _ = self.startAddress(drama)
                 }
                 let background = self.dataTask
@@ -263,7 +301,7 @@ final class FeedPreview: ObservableObject {
                 } else {
                     self.setForegroundReady(false)
                 }
-                var entry = self.retained.removeValue(forKey: drama.id)
+                var entry = continuation == nil ? self.retained.removeValue(forKey: drama.id) : nil
                 if entry != nil {
                     feedLog.info("retained release id=\(drama.id, privacy: .public) reason=selected")
                 }
@@ -286,12 +324,20 @@ final class FeedPreview: ObservableObject {
                 if entry == nil {
                     await background?.value
                     try Task.checkCancellation()
-                    let address = try await self.address(drama)
+                    let address: Address
+                    if let (detail, episode) = continuation {
+                        address = try await Self.resolveAddress(detail: detail, episode: episode, detailTime: 0)
+                    } else {
+                        address = try await self.address(drama)
+                    }
                     try Task.checkCancellation()
                     entry = try await self.prepare(address, preview: false)
                 }
                 guard let entry else { return }
                 guard self.ticket == token, !Task.isCancelled else { entry.close(); return }
+                if self.measurement?.isLaunch == true, entry.player == nil {
+                    entry.player = self.makePlayer(entry)
+                }
                 self.currentEntry = entry
                 self.measurement?.prepared(mode: mode, quality: entry.address.track.definition,
                     detail: entry.address.detailTime, address: entry.address.addressTime, media: entry.timing)
@@ -316,7 +362,7 @@ final class FeedPreview: ObservableObject {
             } catch {
                 guard let self, self.ticket == token, !Task.isCancelled else { return }
                 self.foregroundLoading = false
-                self.addresses[drama.id] = nil
+                if continuation == nil { self.addresses[drama.id] = nil }
                 self.pump()
                 if retry, !(error is DramaAPI.PlaybackRefusal), !(error is PublicEpisodeSource.Failure) {
                     try? await Task.sleep(for: .seconds(2))
@@ -352,15 +398,19 @@ final class FeedPreview: ObservableObject {
         let id = drama.id
         let request = Task<Address, Error> {
             let started = SwipeTiming.now
+            let firstID = launchMeasurement != nil || measurement?.isLaunch == true ? drama.firstEpisodeID : nil
+            async let speculative = Self.speculativeTrack(episodeID: firstID, seriesID: id)
             let detail = try await DramaAPI.shared.detail(drama: drama)
-            let addressedAt = SwipeTiming.now
+            let detailTime = SwipeTiming.now - started
             guard let first = detail.episodes.first else { throw HGError.message("这部剧暂时没有可播放剧集") }
             try Task.checkCancellation()
-            let track = try await DramaAPI.shared.track(episodeID: first.id, seriesID: detail.drama.id, preview: true)
-            try Task.checkCancellation()
-            guard track.playbackExpiry.map({ $0 > Date() }) ?? true else { throw MediaError.unavailable }
-            return Address(detail: detail, episodeID: first.id, track: track, expires: track.prefetchDeadline(),
-                detailTime: addressedAt - started, addressTime: SwipeTiming.now - addressedAt)
+            if first.index == 1 { onFirstEpisode?(id, first.id) }
+            if first.id == firstID, let (track, elapsed) = await speculative,
+               track.playbackExpiry.map({ $0 > Date() }) ?? true {
+                return Address(detail: detail, episodeID: first.id, track: track, expires: track.prefetchDeadline(),
+                               detailTime: detailTime, addressTime: elapsed)
+            }
+            return try await Self.resolveAddress(detail: detail, episode: first, detailTime: detailTime)
         }
         addressTasks[id] = request
         Task { [weak self] in
@@ -382,6 +432,22 @@ final class FeedPreview: ObservableObject {
             self.pump()
         }
         return request
+    }
+
+    private static func speculativeTrack(episodeID: String?, seriesID: String) async -> (VideoTrack, TimeInterval)? {
+        guard let episodeID else { return nil }
+        let started = SwipeTiming.now
+        guard let track = try? await DramaAPI.shared.track(episodeID: episodeID, seriesID: seriesID, preview: true) else { return nil }
+        return (track, SwipeTiming.now - started)
+    }
+
+    private static func resolveAddress(detail: DramaDetail, episode: Episode, detailTime: TimeInterval) async throws -> Address {
+        let started = SwipeTiming.now
+        let track = try await DramaAPI.shared.track(episodeID: episode.id, seriesID: detail.drama.id, preview: true)
+        try Task.checkCancellation()
+        guard track.playbackExpiry.map({ $0 > Date() }) ?? true else { throw MediaError.unavailable }
+        return Address(detail: detail, episodeID: episode.id, track: track, expires: track.prefetchDeadline(),
+            detailTime: detailTime, addressTime: SwipeTiming.now - started)
     }
 
     private func prepare(_ address: Address, preview: Bool) async throws -> Prepared {
@@ -410,6 +476,7 @@ final class FeedPreview: ObservableObject {
             feedLog.debug("pump skipped suspended=\(self.suspended) priming=\(self.priming)")
             return
         }
+        if measurement?.isLaunch == true, !rendered { return }
         let addressLimit = foregroundLoading && addressTasks[dramaID ?? ""] == nil ? 1 : 2
         for drama in upcoming where addressTasks.count < addressLimit {
             if addresses[drama.id] == nil, retained[drama.id] == nil, addressTasks[drama.id] == nil, !skipped.contains(drama.id) {
@@ -473,6 +540,7 @@ final class FeedPreview: ObservableObject {
             return
         }
         feedLog.info("pump selected id=\(id, privacy: .public) priming=\(self.priming)")
+        let isLaunch = priming
         dataID = id
         dataTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
@@ -492,6 +560,7 @@ final class FeedPreview: ObservableObject {
                 feedLog.info("prefetch complete id=\(id, privacy: .public)")
                 feedLog.info("retained write id=\(id, privacy: .public) reason=prefetch")
                 self.retained[id] = entry
+                if isLaunch, !self.suspended { self.warm(entry) }
                 self.dataRetries[id] = nil
             } catch {
                 if Task.isCancelled {
@@ -552,14 +621,12 @@ final class FeedPreview: ObservableObject {
             }
         })
         observations.append(player.observe(\.timeControlStatus, options: [.initial, .old, .new]) { [weak self] player, change in
-            let isInitial = change.oldValue == nil
             let playbackStarted = change.newValue == .playing
             let observedAt = ProcessInfo.processInfo.systemUptime
             Task { @MainActor in
                 guard let self, self.ticket == ticket else { return }
                 let waiting = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
                 if self.buffering != waiting { self.buffering = waiting }
-                guard !isInitial else { return }
                 if playbackStarted {
                     self.measurement?.playing(at: observedAt)
                     if Self.probeEnabled, self.probePlaying == nil { self.probePlaying = observedAt }
@@ -594,7 +661,7 @@ final class FeedPreview: ObservableObject {
         self.player = player
         foregroundLoading = false
         if suspended { stream?.pause() }
-        else if prepared { player.playImmediately(atRate: 1) }
+        else if prepared || measurement?.isLaunch == true { player.playImmediately(atRate: 1) }
         else { player.play() }
     }
 
@@ -606,8 +673,11 @@ final class FeedPreview: ObservableObject {
 
     func markRendered(_ player: AVPlayer, at time: TimeInterval) {
         guard self.player === player else { return }
+        let firstFrame = !rendered
         rendered = true
         measurement?.frame(at: time)
+        if player.timeControlStatus == .playing { measurement?.playing() }
+        if firstFrame, let dramaID { onFirstFrame?(dramaID) }
         if Self.probeEnabled, probeFrame == nil { probeFrame = time }
     }
 
@@ -659,9 +729,11 @@ final class FeedPreview: ObservableObject {
         retryWake = nil
         detach()?.close()
         measurement = nil
+        launchMeasurement = nil
         priming = false
         suspended = false
         dramaID = nil
+        episodeOffset = 0
         detail = nil
         rendered = false
         paused = false
