@@ -43,6 +43,7 @@ import JavaScriptCore
         try checkPlaybackRegistration()
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let resources = root.appendingPathComponent("Sources/Networking")
+        try await checkDetailRoutes(resources)
         let fixtures = try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("Tests/Fixtures/SigningOracle.json"))) as! [[String: Any]]
         for fixture in fixtures {
             let timestamp = (fixture["timestamp"] as! NSNumber).int64Value
@@ -640,8 +641,10 @@ private func checkRecommendations(resources: URL) async throws {
     precondition(saved["deviceProfileVersion"] as? Int == 1)
     precondition(ProtocolJSON.dictionary(saved["identity"])["deviceID"] as? String == "7000000000000011")
     precondition(RecommendationFixtureProtocol.registrationCount() == 1, "Legacy recommendation device must migrate once")
-    precondition(first.dramas.map(\.id) == ["7000000000000101", "7000000000000102"])
+    precondition(first.dramas.map(\.id) == ["7000000000000101", "7673855639302442008", "7000000000000102", "7676331072090541118"], "\(first.dramas.map(\.id))")
+    precondition(first.dramas.map(\.episodeCount) == [7, 0, 126, 0])
     precondition(first.dramas.first?.title == "预加载")
+    print("PASS recommendationKeepsZeroEpisodeDramas")
     precondition(first.hasMore && first.nextOffset == 20)
     let resumed = DramaAPI(resourceDirectory: resources, configuration: config, profile: profile)
     guard let cursor = first.nextCursor else { throw HGError.message("缺少推荐游标") }
@@ -759,7 +762,8 @@ private final class RecommendationFixtureProtocol: URLProtocol, @unchecked Senda
             {"code":0,"data":{"tab_item":[{"tab_type":16,"session_id":"preload","client_template":2,"cell_data":[
               {"cell_id_str":"1234","show_type":1},
               {"cell_id_str":"5678","show_type":2,"cell_data":[
-                {"video_data":{"series_id":7000000000000101,"video_detail":{"series_title":"预加载"}}}
+                {"video_data":{"series_id":7000000000000101,"video_detail":{"series_title":"预加载","episode_cnt":7}}},
+                {"video_data":{"series_id":"7673855639302442008","video_detail":{"series_title":"集数未知","episode_cnt":0}}}
               ]}
             ]}]}}
             """
@@ -771,14 +775,15 @@ private final class RecommendationFixtureProtocol: URLProtocol, @unchecked Senda
             json = """
             {"code":0,"data":{"has_more":true,"next_offset":20,"session_id":"continuation","cell_view":
               {"video_detail":{"video_detail_list":[
-                {"series_id_str":"7000000000000101","series_title":"重复"},
-                {"series_id_str":"7000000000000102","series_title":"首屏追加"}
+                {"series_id_str":"7000000000000101","series_title":"重复","episode_cnt":7},
+                {"series_id_str":"7000000000000102","series_title":"首屏追加","episode_count":126},
+                {"series_id_str":"7676331072090541118","series_title":"集数未知","episode_count":0}
               ]}}}}
             """
         case ("/reading/bookapi/bookmall/cell/change/v", "16", "20", "continuation"):
             json = """
             {"code":0,"data":{"has_more":true,"next_offset":20,"cell_view":{"video_data":[
-              {"series_id":"7000000000000103","title":"第二页"}
+              {"series_id":"7000000000000103","title":"第二页","episode_count":655}
             ]}}}
             """
         default:
@@ -796,4 +801,181 @@ private final class RecommendationFixtureProtocol: URLProtocol, @unchecked Senda
     }
 
     override func stopLoading() {}
+}
+
+private func checkDetailRoutes(_ resources: URL) async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [DetailFixtureProtocol.self]
+    let api = DramaAPI(resourceDirectory: resources, configuration: config)
+
+    func input(_ id: String) -> Drama {
+        Drama(id: id, title: "原剧名", coverURL: "https://example.com/original",
+              summary: "原简介", episodeCount: 12)
+    }
+
+    func detail(_ id: String, routes: [String]) async throws -> DramaDetail {
+        DetailFixtureProtocol.resetRoutes()
+        defer { precondition(DetailFixtureProtocol.routes() == routes) }
+        return try await api.detail(drama: input(id))
+    }
+    let video = "video_detail", directoryRoute = "directory", preloadRoute = "preload", webRoute = "web"
+
+    let app = try await detail("1000", routes: [video])
+    precondition(app.episodes.map(\.id) == ["7000000000000000091", "7000000000000000092"])
+    precondition(app.episodes.map(\.index) == [1, 2])
+    precondition(app.episodes.map(\.title) == ["第1集", "新章"])
+    precondition(app.drama.title == "App 剧名" && app.drama.coverURL == "https://example.com/app")
+    precondition(app.drama.summary == "App 简介" && app.drama.episodeCount == 2)
+    print("PASS videoDetailSortsDeduplicatesAndPreservesNumericIDs")
+
+    let directory = try await detail("1001", routes: [video, directoryRoute])
+    precondition(directory.episodes.map(\.id) == ["7000000000000000093", "7000000000000000091", "7000000000000000092"])
+    precondition(directory.episodes.map(\.index) == [1, 2, 3])
+    precondition(directory.episodes.map(\.title) == ["第1集", "第2集", "新章"])
+    precondition(directory.drama.title == "目录剧名" && directory.drama.coverURL == "https://example.com/directory")
+    precondition(directory.drama.summary == "这是目录简介" && directory.drama.episodeCount == 15)
+
+    let partial = try await detail("1002", routes: [video, directoryRoute])
+    precondition(partial.drama.title == "部分剧名")
+    precondition(partial.drama.coverURL == "https://example.com/original")
+    precondition(partial.drama.summary == "原简介" && partial.drama.episodeCount == 12)
+
+    let preload = try await detail("1003", routes: [video, directoryRoute, preloadRoute])
+    precondition(preload.episodes.map(\.id) == ["103"])
+    let web = try await detail("1004", routes: [video, directoryRoute, preloadRoute, webRoute])
+    precondition(web.episodes.map(\.id) == ["104"])
+    precondition(web.episodes.map(\.index) == [2] && web.drama.episodeCount == 12)
+    print("PASS: directory order, deduplication, title and metadata fallback, preload and web fallback, and opaque web VID filtering.")
+
+    print("PASS videoDetailRejectsWrongSeriesAndIncompleteListsInRouteOrder")
+
+    do {
+        _ = try await detail("1005", routes: [video, directoryRoute, preloadRoute, webRoute])
+        fatalError("Expected all detail routes to fail")
+    } catch let error as DramaAPI.EpisodeListUnavailable {
+        precondition(error.localizedDescription == "暂时拿不到分集列表，请稍后重试")
+        precondition(!DramaAPI.shouldRetryPreview(after: error))
+    }
+    print("PASS directoryCode101104FallsBackAndPreviewDoesNotRetryAfterAllRoutesFail")
+}
+
+private final class DetailFixtureProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    private static let routeLock = NSLock()
+    private static var visitedRoutes: [String] = []
+
+    static func resetRoutes() {
+        routeLock.lock()
+        defer { routeLock.unlock() }
+        visitedRoutes = []
+    }
+
+    static func routes() -> [String] {
+        routeLock.lock()
+        defer { routeLock.unlock() }
+        return visitedRoutes
+    }
+
+    private func record(_ route: String) {
+        Self.routeLock.lock()
+        defer { Self.routeLock.unlock() }
+        Self.visitedRoutes.append(route)
+    }
+
+    override func startLoading() {
+        let url = request.url!
+        let json: String
+        switch url.path {
+        case "/service/2/device_register":
+            json = #"{"device_id":"7000000000000000011","install_id":"7000000000000000012"}"#
+        case "/service/2/app_alert_check":
+            json = "{}"
+        case "/novel/player/video_detail/v1":
+            record("video_detail")
+            precondition(url.host == "api5-normal-sinfonlineb.fqnovel.com" && request.httpMethod == "POST")
+            precondition(request.value(forHTTPHeaderField: "User-Agent") == DramaAPI.mobileUserAgent)
+            precondition(request.value(forHTTPHeaderField: "Accept") == "application/json")
+            precondition(request.value(forHTTPHeaderField: "Content-Type") == "application/json; charset=utf-8")
+            precondition(request.value(forHTTPHeaderField: "Content-Encoding") == "gzip")
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            precondition(query.contains(URLQueryItem(name: "device_id", value: "7000000000000000011")))
+            for (key, value) in PlaybackRequestProfile.parameters {
+                precondition(query.contains(URLQueryItem(name: key, value: value)))
+            }
+            let biz: [String: Any] = [
+                "caller_scene": "single_col", "detail_page_version": 0, "from_video_id": "",
+                "need_all_video_definition": false, "need_mp4_align": false, "source": 4, "video_id_type": 1
+            ]
+            let stub = request.value(forHTTPHeaderField: "x-ss-stub")
+            let id = (1000...1005).map(String.init).first { candidate in
+                let body = try! HGCrypto.gzip(ProtocolJSON.data(["series_id": candidate, "biz_param": biz]))
+                return stub == HGCrypto.md5(body).hexString.uppercased()
+            }
+            switch id {
+            case "1000":
+                json = """
+                {"code":0,"data":{"video_data":{"series_id":1000,"series_title":"App 剧名",
+                  "cover_url":"https://example.com/app","abstract":"App 简介","episode_cnt":2,"video_list":[
+                  {"vid":7000000000000000092,"vid_index":2,"title":"新章","series_id":"1000"},
+                  {"vid":"7000000000000000091","vid_index":3,"title":"重复"},
+                  {"vid":"7000000000000000091","vid_index":1,"disable_play":true}]}}}
+                """
+            case "1001":
+                json = #"{"code":0,"data":{"video_data":{"series_id":"9999","video_list":[{"vid":"801","vid_index":1}]}}}"#
+            case "1002":
+                json = #"{"code":0,"data":{"video_data":{"series_id":"1002","video_list":[{"vid":"802","vid_index":1,"series_id":"9999"}]}}}"#
+            case "1003":
+                json = #"{"code":0,"data":{"video_data":{"series_id":"1003","episode_cnt":2,"video_list":[{"vid":"803","vid_index":1},{"vid":"803","vid_index":2}]}}}"#
+            case "1004":
+                json = #"{"code":0,"data":{"video_data":{"series_id":"1004","video_list":[{"vid":"opaque","vid_index":1}]}}}"#
+            case "1005":
+                json = #"{"code":500,"data":{"video_data":{"series_id":"1005","video_list":[{"vid":"805","vid_index":1}]}}}"#
+            default:
+                fatalError("Unexpected video detail body signature")
+            }
+        case "/reading/bookapi/directory/all_items/v":
+            record("directory")
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            precondition(url.host == "api5-normal-sinfonlinea.fqnovel.com" && request.httpMethod == "GET")
+            precondition(request.value(forHTTPHeaderField: "User-Agent") == DramaAPI.videoTabV5UserAgent)
+            precondition(request.value(forHTTPHeaderField: "Accept") == "application/json")
+            precondition(query.contains(URLQueryItem(name: "device_id", value: "7000000000000000011")))
+            switch query.first(where: { $0.name == "book_id" })?.value {
+            case "1001":
+                json = """
+                {"code":0,"data":{"book_info":{"book_name":"目录剧名","thumb_url":"https://example.com/directory","abstract":"这是目录简介","serial_count":15},"item_data_list":[
+                  {"item_id":7000000000000000093,"title":"目录简介"},
+                  {"item_id":"7000000000000000093","title":"重复"},
+                  {"item_id":7000000000000000091,"title":""},
+                  {"item_id":7000000000000000092,"title":"新章"}]}}
+                """
+            case "1002":
+                json = #"{"code":0,"data":{"book_info":{"book_name":"部分剧名"},"item_data_list":[{"item_id":102}]}}"#
+            case "1004":
+                json = #"{"code":0,"data":{"item_data_list":[]}}"#
+            case "1003", "1005":
+                json = #"{"code":101104,"message":"该书不存在或已停止合作，请去书城阅读新书","data":{"item_list":[],"book_info":{}}}"#
+            default:
+                fatalError("Unexpected directory book_id")
+            }
+        case "/novel/player/multi_video_detail/preload/v1":
+            record("preload")
+            json = #"{"code":0,"data":{"1003":{"video_data":{"video_list":[{"vid":"103","vid_index":1}]}}}}"#
+        case "/player/1004":
+            record("web")
+            json = #"<script>{"vid_list":["v1_opaque","104","v1_other"]}</script>"#
+        case "/player/1005":
+            record("web")
+            json = ""
+        default:
+            fatalError("Unexpected detail request path: \(url.path)")
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(json.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
 }

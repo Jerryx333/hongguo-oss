@@ -164,7 +164,8 @@ actor DramaAPI {
                 "title": firstText(detail["series_title"], row["title"]),
                 "cover": firstText(detail["series_cover"], row["cover"]),
                 "series_intro": detail["series_intro"] ?? "",
-                "episode_cnt": detail["episode_cnt"] ?? ProtocolJSON.array(detail["video_list"]).count,
+                "episode_cnt": detail["episode_cnt"] ?? detail["episode_count"] ?? row["episode_cnt"]
+                    ?? row["episode_count"] ?? ProtocolJSON.array(detail["video_list"]).count,
                 "video_list": detail["video_list"] ?? row["video_list"] ?? []
             ]
             return parseDrama(fields)
@@ -421,36 +422,140 @@ actor DramaAPI {
     func detail(drama: Drama) async throws -> DramaDetail {
         guard ProtocolJSON.identifier(drama.id) != nil else { throw HGError.message("剧集编号无效") }
         if let cached = detailCache[drama.id], (detailExpiry[drama.id] ?? .distantPast) > Date() { return cached }
-        do {
-            let biz: [String: Any] = ["detail_page_version":0, "disable_digg_stat":false,
-                "image_shrink_datas_str":"W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjkwMCwic2hyaW5rX3R5cGUiOjN9LHsiaW1hZ2VfdHlwZSI6NCwiaW1hZ2Vfd2lkdGgiOjU0LCJzaHJpbmtfdHlwZSI6NH1d",
-                "need_all_video_definition":false, "need_mp4_align":false, "screen_width_px":"900", "source":7, "use_os_player":false, "use_server_dns":false]
-            let response = try await api(path: "/novel/player/multi_video_detail/preload/v1", body: ["biz_param":biz, "dr_scene":"preload", "series_id":drama.id])
-            let data = ProtocolJSON.dictionary(response["data"]), entry = ProtocolJSON.dictionary(data[drama.id]), video = ProtocolJSON.dictionary(entry["video_data"])
-            let intro = ProtocolJSON.text(video["series_intro"])
-            let episodes: [Episode] = ProtocolJSON.array(video["video_list"]).compactMap { value in
-                let row = ProtocolJSON.dictionary(value)
-                guard let id = ProtocolJSON.identifier(row["vid"]) else { return nil }
-                let index = max(1, ProtocolJSON.integer(row["vid_index"]))
-                let rawTitle = ProtocolJSON.text(row["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let title = rawTitle.isEmpty || (!intro.isEmpty && intro.contains(rawTitle)) ? "第\(index)集" : String(rawTitle.prefix(30))
-                return Episode(id: id, index: index, title: title)
-            }.sorted { $0.index < $1.index }
-            guard !episodes.isEmpty else { throw HGError.message("暂未取得分集列表") }
-            let updated = Drama(id: drama.id, title: firstText(video["series_title"], drama.title), coverURL: cleanURL(firstText(video["series_cover"], drama.coverURL)), summary: intro.isEmpty ? drama.summary : intro, episodeCount: max(episodes.count, ProtocolJSON.integer(video["episode_cnt"])))
-            let topicTags = ProtocolJSON.array(video["secondary_infos"]).compactMap { value -> String? in
-                let info = ProtocolJSON.dictionary(value)
-                let tag = ProtocolJSON.text(info["content"]).trimmingCharacters(in: .whitespacesAndNewlines)
-                return ProtocolJSON.integer(info["data_type"]) == 3 && !tag.isEmpty ? tag : nil
-            }
-            let result = DramaDetail(drama: updated, episodes: episodes, cast: castMembers(video), topicTags: topicTags)
-            cacheDetail(result)
-            return result
-        } catch {
+        let routes = [videoDetail, directoryDetail, preloadDetail, webDetail]
+        for route in routes {
             try Task.checkCancellation()
-            if let result = try? await webDetail(drama) { cacheDetail(result); return result }
-            throw error
+            do {
+                let result = try await route(drama)
+                try Task.checkCancellation()
+                cacheDetail(result)
+                return result
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+            }
         }
+        throw EpisodeListUnavailable()
+    }
+
+    private func videoDetail(_ drama: Drama) async throws -> DramaDetail {
+        let identity: RegisteredIdentity
+        if let cached = successfulPlaybackIdentity { identity = cached }
+        else { identity = try await freshPlaybackIdentity() }
+        let biz: [String: Any] = [
+            "caller_scene": "single_col", "detail_page_version": 0, "from_video_id": "",
+            "need_all_video_definition": false, "need_mp4_align": false, "source": 4, "video_id_type": 1
+        ]
+        let body = try HGCrypto.gzip(ProtocolJSON.data(["series_id": drama.id, "biz_param": biz]))
+        let device = Self.mobileDevice(identity)
+        let signed = try await signer.signedPlaybackV5(
+            baseURL: "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/",
+            query: device.keys.sorted().map { [$0, device[$0]!] }, body: body, device: device,
+            now: Int64(Date().timeIntervalSince1970 * 1000))
+        var headers = signed.headers
+        headers["User-Agent"] = Self.mobileUserAgent
+        headers["Accept"] = "application/json"
+        headers["Content-Type"] = "application/json; charset=utf-8"
+        headers["Content-Encoding"] = "gzip"
+        let bytes = try await fetch(url: signed.url, body: body, headers: headers, timeout: 8, playback: true)
+        let response = try ProtocolJSON.object(bytes)
+        let video = ProtocolJSON.dictionary(ProtocolJSON.dictionary(response["data"])["video_data"])
+        guard Int(ProtocolJSON.text(response["code"])) == 0,
+              ProtocolJSON.identifier(video["series_id"]) == drama.id else { throw EpisodeListUnavailable() }
+
+        let intro = firstText(video["abstract"], video["series_intro"], drama.summary)
+        let sorted = try ProtocolJSON.array(video["video_list"]).enumerated().map { offset, value in
+            let row = ProtocolJSON.dictionary(value)
+            guard let id = ProtocolJSON.identifier(row["vid"]),
+                  row["series_id"] == nil || row["series_id"] is NSNull ||
+                    ProtocolJSON.identifier(row["series_id"]) == drama.id else { throw EpisodeListUnavailable() }
+            let reportedIndex = ProtocolJSON.integer(row["vid_index"])
+            let index = reportedIndex > 0 ? reportedIndex : offset + 1
+            // disable_play 是播放状态，目录仍保留该集。
+            return Episode(id: id, index: index, title: episodeTitle(row["title"], index: index, intro: intro))
+        }.sorted { $0.index < $1.index }
+        var seen = Set<String>()
+        let episodes = sorted.filter { seen.insert($0.id).inserted }
+        guard !episodes.isEmpty, ProtocolJSON.integer(video["episode_cnt"]) <= episodes.count else {
+            throw EpisodeListUnavailable()
+        }
+        let updated = Drama(id: drama.id, title: firstText(video["series_title"], drama.title),
+                            coverURL: cleanURL(firstText(video["series_cover"], video["cover_url"], drama.coverURL)),
+                            summary: intro, episodeCount: episodes.count)
+        return videoMetadata(video, drama: updated, episodes: episodes)
+    }
+
+    func directoryDetail(_ drama: Drama) async throws -> DramaDetail {
+        let identity: RegisteredIdentity
+        if let cached = successfulPlaybackIdentity { identity = cached }
+        else { identity = try await freshPlaybackIdentity() }
+        let device = Self.mobileDevice(identity)
+        var query = device
+        query["book_id"] = drama.id
+        let signed = try await signer.signedPlaybackGetV5(
+            baseURL: "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/directory/all_items/v/",
+            query: query.keys.sorted().map { [$0, query[$0]!] }, device: device,
+            now: Int64(Date().timeIntervalSince1970 * 1000))
+        var headers = signed.headers
+        headers["User-Agent"] = Self.videoTabV5UserAgent
+        headers["Accept"] = "application/json"
+        let data = try await fetch(url: signed.url, headers: headers, timeout: 8, playback: true)
+        return try parseDirectoryDetail(ProtocolJSON.object(data), drama: drama)
+    }
+
+    private func parseDirectoryDetail(_ response: [String: Any], drama: Drama) throws -> DramaDetail {
+        guard Int(ProtocolJSON.text(response["code"])) == 0 else { throw EpisodeListUnavailable() }
+        let data = ProtocolJSON.dictionary(response["data"])
+        let info = ProtocolJSON.dictionary(data["book_info"])
+        let intro = firstText(info["abstract"], drama.summary)
+        var seen = Set<String>()
+        var episodes: [Episode] = []
+        for value in ProtocolJSON.array(data["item_data_list"]) {
+            let row = ProtocolJSON.dictionary(value)
+            guard let id = ProtocolJSON.identifier(row["item_id"]), seen.insert(id).inserted else { continue }
+            let index = episodes.count + 1
+            episodes.append(Episode(id: id, index: index, title: episodeTitle(row["title"], index: index, intro: intro)))
+        }
+        guard !episodes.isEmpty else { throw HGError.message("暂未取得分集列表") }
+        let reportedCount = ProtocolJSON.integer(info["serial_count"])
+        let updated = Drama(id: drama.id, title: firstText(info["book_name"], drama.title),
+                            coverURL: cleanURL(firstText(info["thumb_url"], drama.coverURL)), summary: intro,
+                            episodeCount: max(episodes.count, reportedCount > 0 ? reportedCount : drama.episodeCount))
+        return DramaDetail(drama: updated, episodes: episodes)
+    }
+
+    private func episodeTitle(_ value: Any?, index: Int, intro: String) -> String {
+        let title = ProtocolJSON.text(value).trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty || intro.contains(title) ? "第\(index)集" : String(title.prefix(30))
+    }
+
+    private func preloadDetail(_ drama: Drama) async throws -> DramaDetail {
+        let biz: [String: Any] = ["detail_page_version":0, "disable_digg_stat":false,
+            "image_shrink_datas_str":"W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjkwMCwic2hyaW5rX3R5cGUiOjN9LHsiaW1hZ2VfdHlwZSI6NCwiaW1hZ2Vfd2lkdGgiOjU0LCJzaHJpbmtfdHlwZSI6NH1d",
+            "need_all_video_definition":false, "need_mp4_align":false, "screen_width_px":"900", "source":7, "use_os_player":false, "use_server_dns":false]
+        let response = try await api(path: "/novel/player/multi_video_detail/preload/v1", body: ["biz_param":biz, "dr_scene":"preload", "series_id":drama.id])
+        let data = ProtocolJSON.dictionary(response["data"]), entry = ProtocolJSON.dictionary(data[drama.id]), video = ProtocolJSON.dictionary(entry["video_data"])
+        let intro = ProtocolJSON.text(video["series_intro"])
+        let episodes: [Episode] = ProtocolJSON.array(video["video_list"]).compactMap { value in
+            let row = ProtocolJSON.dictionary(value)
+            guard let id = ProtocolJSON.identifier(row["vid"]) else { return nil }
+            let index = max(1, ProtocolJSON.integer(row["vid_index"]))
+            let title = episodeTitle(row["title"], index: index, intro: intro)
+            return Episode(id: id, index: index, title: title)
+        }.sorted { $0.index < $1.index }
+        guard !episodes.isEmpty else { throw HGError.message("暂未取得分集列表") }
+        let updated = Drama(id: drama.id, title: firstText(video["series_title"], drama.title), coverURL: cleanURL(firstText(video["series_cover"], drama.coverURL)), summary: intro.isEmpty ? drama.summary : intro, episodeCount: max(episodes.count, ProtocolJSON.integer(video["episode_cnt"])))
+        return videoMetadata(video, drama: updated, episodes: episodes)
+    }
+
+    private func videoMetadata(_ video: [String: Any], drama: Drama, episodes: [Episode]) -> DramaDetail {
+        let topicTags = ProtocolJSON.array(video["secondary_infos"]).compactMap { value -> String? in
+            let info = ProtocolJSON.dictionary(value)
+            let tag = ProtocolJSON.text(info["content"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return ProtocolJSON.integer(info["data_type"]) == 3 && !tag.isEmpty ? tag : nil
+        }
+        return DramaDetail(drama: drama, episodes: episodes, cast: castMembers(video), topicTags: topicTags)
     }
 
     func rank(board: RankBoard, page: Int) async throws -> RankPage {
@@ -947,7 +1052,11 @@ actor DramaAPI {
     }
 
     static func shouldRetryPreview(after error: Error) -> Bool {
-        !(error is PlaybackRefusal || error is PublicEpisodeSource.Failure || error is CombinedPlaybackFailure)
+        !(error is EpisodeListUnavailable || error is PlaybackRefusal || error is PublicEpisodeSource.Failure || error is CombinedPlaybackFailure)
+    }
+
+    struct EpisodeListUnavailable: LocalizedError {
+        var errorDescription: String? { "暂时拿不到分集列表，请稍后重试" }
     }
 
     struct CombinedPlaybackFailure: LocalizedError {
@@ -1370,11 +1479,12 @@ actor DramaAPI {
         guard let text = embeddedJSON(html, key: "vid_list", opening: 91, closing: 93), let bytes = text.data(using: .utf8),
               let wrapper = try? ProtocolJSON.object(Data("{\"rows\":".utf8) + bytes + Data("}".utf8)) else { throw HGError.message("官网暂未提供分集列表") }
         let episodes = ProtocolJSON.array(wrapper["rows"]).enumerated().compactMap { index,value -> Episode? in
+            // The website also returns opaque v1_ player VIDs. Keep only numeric episode IDs.
             guard let id = ProtocolJSON.identifier(value) else { return nil }
             return Episode(id: id, index: index + 1, title: "第\(index + 1)集")
         }
         guard !episodes.isEmpty else { throw HGError.message("官网暂未提供分集列表") }
-        let updated = Drama(id: drama.id, title: jsonString(html,key:"series_name") ?? drama.title, coverURL: cleanURL(jsonString(html,key:"series_cover") ?? drama.coverURL), summary: drama.summary, episodeCount: episodes.count)
+        let updated = Drama(id: drama.id, title: jsonString(html,key:"series_name") ?? drama.title, coverURL: cleanURL(jsonString(html,key:"series_cover") ?? drama.coverURL), summary: drama.summary, episodeCount: max(drama.episodeCount, episodes.count))
         return DramaDetail(drama: updated, episodes: episodes)
     }
     private func jsonString(_ text: String, key: String) -> String? {
