@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from OOIUa/hongguo-android Client/WebSource/AppSource and their attributed upstreams.
 import Foundation
+import OSLog
 
 final class ProtocolSessionDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -8,7 +9,7 @@ final class ProtocolSessionDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 actor DramaAPI {
-    static let shared = DramaAPI(usePersistentPlayback: true)
+    static let shared = DramaAPI()
     private static let playbackBudget: TimeInterval = 20
     // A lookup and its child requests share a deadline even while this actor serves other episodes.
     @TaskLocal static var playbackDeadline: TimeInterval?
@@ -17,8 +18,6 @@ actor DramaAPI {
     private let signer: ProtocolSigner
     private let deviceID: String
     private let recommendationProfile: URL
-    private let usePersistentPlayback: Bool
-    private var persistentPlaybackRetryAt: TimeInterval = 0
     private(set) var recommendationUsesHotFeed = false
     private var recommendationIdentity: RegisteredIdentity?
     private var recommendationRegistration: Task<RegisteredIdentity, Error>?
@@ -28,8 +27,11 @@ actor DramaAPI {
     private var detailOrder: [String] = []
     private var seenByDiscovery: [String: [String]] = [:]
     private var searchCursors: [String: SearchCursor] = [:]
-    private(set) var lastPlaybackTrace = ""
-    private var registrationFailedAt: Date?
+    private static let playbackLog = Logger(subsystem: "Hongguo", category: "PlaybackLookup")
+    private var playbackTraces: [String: String] = [:]
+
+    func playbackTrace(episodeID: String) -> String { playbackTraces[episodeID] ?? "" }
+    private var registrationCooldown = PlaybackRegistration.Cooldown()
     private var successfulPlaybackIdentity: RegisteredIdentity?
     private var relatedCache: [String: [RelatedWork]] = [:]
     private var releaseCache: [String: String] = [:]
@@ -40,10 +42,9 @@ actor DramaAPI {
     private struct SearchCursor { var upstreamOffset = 0; var passback = ""; var searchID = ""; var results = [Drama](); var hasMore = true; var fetchedAt = Date() }
 
     init(resourceDirectory: URL? = nil, configuration: URLSessionConfiguration = .ephemeral,
-         profile: URL? = nil, usePersistentPlayback: Bool = false) {
+         profile: URL? = nil) {
         recommendationProfile = profile ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
             .appendingPathComponent("Library/Application Support/Hongguo/recommendation-device.json")
-        self.usePersistentPlayback = usePersistentPlayback || profile != nil
         let config = configuration.copy() as! URLSessionConfiguration
         config.httpCookieStorage = nil; config.urlCache = nil; config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpShouldSetCookies = false; config.timeoutIntervalForRequest = 18; config.timeoutIntervalForResource = 25
@@ -66,11 +67,14 @@ actor DramaAPI {
         case "latest": return try await browse(genre: "short_play", filters: ["sort":"online_time"], offset: offset)
         case "recommend", "hot": return try await browse(genre: "short_play", filters: ["sort":"hot_score"], offset: offset)
         default:
-            if !recommendationUsesHotFeed {
+            if !recommendationUsesHotFeed || (offset == 0 && cursor == nil) {
                 do {
                     let page = try await recommend(cursor: cursor, timing: timing, onPreload: onPreload)
                     try Task.checkCancellation()
-                    if !recommendationUsesHotFeed && !page.dramas.isEmpty { return page }
+                    if !page.dramas.isEmpty {
+                        recommendationUsesHotFeed = false
+                        return page
+                    }
                 } catch {
                     try Task.checkCancellation()
                     if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
@@ -197,7 +201,7 @@ actor DramaAPI {
             baseURL: "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/bookmall/\(route)/v",
             query: pairs + query + [["ts", String(now / 1000)]], body: nil, device: device)
         var headers = Self.playbackHeaders(identity, post: false).merging(signed.headers) { _, signed in signed }
-        headers["User-Agent"] = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/b5e187f; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)"
+        headers["User-Agent"] = PlaybackRequestProfile.mobileUserAgent
         headers["x-ss-dp"] = "8662"
         headers["lc"] = "101"
         headers["x-reading-request"] = "\(headers["x-ss-req-ticket"] ?? String(now))-\(Int32.random(in: 0...Int32.max))"
@@ -209,6 +213,25 @@ actor DramaAPI {
         return data
     }
 
+    private struct RecommendationDeviceProfile: Codable {
+        // Bump when the device information used by anonymous registration changes.
+        static let currentVersion = 1
+        let deviceProfileVersion: Int
+        let identity: RegisteredIdentity
+
+        struct Version: Decodable {
+            private enum CodingKeys: CodingKey { case deviceProfileVersion }
+            let deviceProfileVersion: Int?
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                deviceProfileVersion = container.contains(.deviceProfileVersion)
+                    ? try container.decode(Int.self, forKey: .deviceProfileVersion)
+                    : nil
+            }
+        }
+    }
+
     private func persistentRecommendationIdentity(timing: RecommendationTiming?) async throws -> RegisteredIdentity {
         let started = ProcessInfo.processInfo.systemUptime
         try Task.checkCancellation()
@@ -217,26 +240,38 @@ actor DramaAPI {
             return try await timedRecommendationRegistration(registration, timing: timing)
         }
         do {
-            let identity = try JSONDecoder().decode(RegisteredIdentity.self, from: Data(contentsOf: recommendationProfile))
+            let data = try Data(contentsOf: recommendationProfile)
+            let decoder = JSONDecoder()
+            let version = try decoder.decode(RecommendationDeviceProfile.Version.self, from: data).deviceProfileVersion
+            let identity: RegisteredIdentity
+            if version == nil {
+                identity = try decoder.decode(RegisteredIdentity.self, from: data)
+            } else {
+                identity = try decoder.decode(RecommendationDeviceProfile.self, from: data).identity
+            }
             guard ProtocolJSON.identifier(identity.deviceID) != nil, ProtocolJSON.identifier(identity.installID) != nil,
                   !identity.cdid.isEmpty, !identity.openUDID.isEmpty else {
                 throw HGError.message("书城推荐设备档案无效")
             }
-            recommendationIdentity = identity
-            await timing?(.profile, ProcessInfo.processInfo.systemUptime - started)
-            return identity
+            if version == RecommendationDeviceProfile.currentVersion {
+                recommendationIdentity = identity
+                await timing?(.profile, ProcessInfo.processInfo.systemUptime - started)
+                return identity
+            }
         } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
-            // Only a missing file starts registration. A corrupt profile must not silently change devices.
+            // A missing profile or a valid profile with outdated device information needs registration.
         } catch {
             await timing?(.profile, ProcessInfo.processInfo.systemUptime - started)
             throw error
         }
         let registrationStarted = ProcessInfo.processInfo.systemUptime
         let registration = Task { [session, recommendationProfile] in
-            let identity = try await PlaybackRegistration.register(session: session, activateDevice: true)
+            let identity = try await PlaybackRegistration.register(session: session)
             try FileManager.default.createDirectory(at: recommendationProfile.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
-            try JSONEncoder().encode(identity).write(to: recommendationProfile, options: .atomic)
+            let profile = RecommendationDeviceProfile(deviceProfileVersion: RecommendationDeviceProfile.currentVersion,
+                                                      identity: identity)
+            try JSONEncoder().encode(profile).write(to: recommendationProfile, options: .atomic)
             return identity
         }
         recommendationRegistration = registration
@@ -470,14 +505,13 @@ actor DramaAPI {
             }
         }
         return try await Self.withPlaybackBudget(Self.playbackBudget) {
-            let attempt = try await self.persistentTrack(episodeID: episodeID, preview: preview)
-            if let track = attempt.track { return track }
-            let newIdentity = attempt.retryFresh ? try await self.freshPlaybackIdentity() : nil
-            return try await self.playbackTrack(
-                initialIdentity: newIdentity,
+            try await self.playbackTrack(episodeID: episodeID,
                 identity: { try await self.freshPlaybackIdentity() },
-                tabV5: { identity in try await self.readTabPlaybackV5(episodeID: episodeID, identity: identity) },
-                mobile: { identity in try await self.readMobilePlayback(episodeID: episodeID, identity: identity) },
+                singleTab: { identity in try await self.readTabPlaybackV5(episodeID: episodeID, identity: identity, single: true) },
+                singleV5: { identity in try await self.readSingleV5(episodeID: episodeID, identity: identity) },
+                tabV5: { identity in try await self.readTabPlaybackV5(episodeID: episodeID, identity: identity, single: false) },
+                mobile: { identity in try await self.readMobilePlayback(episodeID: episodeID, identity: identity, route: .player) },
+                legacyMulti: { identity in try await self.readMobilePlayback(episodeID: episodeID, identity: identity, route: .legacy) },
                 single: { identity in try await self.readSinglePlayback(episodeID: episodeID, identity: identity) },
                 publicEpisode: publicEpisode,
                 read: { route, identity in
@@ -718,41 +752,14 @@ actor DramaAPI {
         while detailOrder.count > 80 { let oldest = detailOrder.removeFirst(); detailCache.removeValue(forKey: oldest); detailExpiry.removeValue(forKey: oldest) }
     }
 
-    private func persistentTrack(episodeID: String, preview: Bool) async throws -> (track: VideoTrack?, retryFresh: Bool) {
-        guard usePersistentPlayback, ProcessInfo.processInfo.systemUptime >= persistentPlaybackRetryAt else {
-            return (nil, false)
-        }
-        do {
-            let identity = try await persistentRecommendationIdentity(timing: nil)
-            try Task.checkCancellation()
-            guard ProcessInfo.processInfo.systemUptime >= persistentPlaybackRetryAt else { return (nil, false) }
-            // Leave the rest of the lookup budget for the existing temporary-device routes.
-            let track = try await Self.withPlaybackBudget(4) { [self] in
-                guard case .model(let model) = try await readTabPlaybackV5(episodeID: episodeID, identity: identity) else {
-                    return nil as VideoTrack?
-                }
-                return try await modelTrack(model, preview: preview)
-            }
-            if let track {
-                lastPlaybackTrace = "T=ok"
-                return (track, false)
-            }
-        } catch {
-            try Task.checkCancellation()
-            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
-        }
-        persistentPlaybackRetryAt = ProcessInfo.processInfo.systemUptime + 30 * 60
-        return (nil, true)
-    }
-
-    /// Fresh anonymous identity for an uncached or empty-response attempt; account devices stay separate.
+    /// Register only when no proven playback identity is available. Account devices stay separate.
     private func freshPlaybackIdentity() async throws -> RegisteredIdentity {
-        if let failed = registrationFailedAt, Date().timeIntervalSince(failed) < 10 { throw HGError.message("匿名播放设备注册失败，请稍后重试") }
-        do { let identity = try await PlaybackRegistration.register(session: session); registrationFailedAt = nil; return identity }
+        try registrationCooldown.check()
+        do { return try await PlaybackRegistration.register(session: session) }
         catch {
             try Task.checkCancellation()
             if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
-            registrationFailedAt = Date()
+            registrationCooldown.record(error)
             throw error
         }
     }
@@ -775,29 +782,45 @@ actor DramaAPI {
     static let playbackHost = "api5-normal-sinfonlineb.fqnovel.com", playbackRetryHost = "api5-normal-hl.fqnovel.com"
     private static let tabVideoPath = "/reading/bookapi/video_tab/multi_video_model/v1/", postVideoPath = "/novel/player/multi_video_model/v1/"
 
-    /// Recover the preferred v5 endpoint before older routes (N3urda 6672b55 / LiuWQ0809 89169c0).
-    /// Reuse only proven anonymous identities; retain cancellation, route order and model-error precedence.
-    func playbackTrack(routes: [PlaybackRoute] = DramaAPI.playbackRoutes, budget requestedBudget: TimeInterval = DramaAPI.playbackBudget,
+    /// Keep one identity throughout a lookup, including empty responses and compatibility reads.
+    func playbackTrack(episodeID: String, routes: [PlaybackRoute] = DramaAPI.playbackRoutes, budget requestedBudget: TimeInterval = DramaAPI.playbackBudget,
                        now: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-                       pause: @Sendable () async throws -> Void = { try await Task.sleep(nanoseconds: 300_000_000) },
-                       initialIdentity: RegisteredIdentity? = nil,
+                       pause: @escaping @Sendable () async throws -> Void = { try await Task.sleep(nanoseconds: 300_000_000) },
                        identity newIdentity: @escaping @Sendable () async throws -> RegisteredIdentity,
+                       singleTab: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
+                       singleV5: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
                        tabV5: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
                        mobile: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
+                       legacyMulti: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
                        single: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
                        publicEpisode: (@Sendable () async throws -> VideoTrack)? = nil,
                        read: @escaping @Sendable (PlaybackRoute, RegisteredIdentity) async throws -> PlaybackRead,
                        use: @Sendable ([String: Any]) async throws -> VideoTrack) async throws -> VideoTrack {
+        playbackTraces[episodeID] = nil
         let started = now()
         try Task.checkCancellation()
         guard requestedBudget > 0 else { throw HGError.message("播放取流超时，请稍后重试") }
         let budget = min(requestedBudget, (Self.playbackDeadline ?? .infinity) - ProcessInfo.processInfo.systemUptime)
         guard budget > 0 else { throw URLError(.timedOut) }
-        var identity: RegisteredIdentity
-        if let initialIdentity { identity = initialIdentity }
-        else if let cached = successfulPlaybackIdentity { identity = cached }
-        else { identity = try await newIdentity() }
         var trace: [String] = []
+        defer {
+            let value = trace.joined(separator: " ")
+            if playbackTraces.count >= 128, playbackTraces[episodeID] == nil,
+               let evicted = playbackTraces.keys.first {
+                playbackTraces.removeValue(forKey: evicted)
+            }
+            playbackTraces[episodeID] = value
+            Self.playbackLog.debug("episode=\(episodeID, privacy: .private) trace=\(value, privacy: .public)")
+        }
+        let identity: RegisteredIdentity
+        if let cached = successfulPlaybackIdentity { identity = cached }
+        else {
+            do { identity = try await newIdentity() }
+            catch {
+                trace.append("R=failed")
+                throw error
+            }
+        }
         var hardFailure: Error?, transientFailure: URLError?, modelFailure: Error?
         var receivedEmpty = false, receivedInvalid = false
         func recordFailure(_ error: Error) {
@@ -815,108 +838,53 @@ actor DramaAPI {
             let remaining = budget - (now() - started) - min(6, budget / 3)
             return try await Self.withPlaybackBudget(remaining, timeoutError: CompatibilityWindowEnded(), operation: operation)
         }
-        defer { lastPlaybackTrace = trace.joined(separator: " ") }
-        let label = mobile == nil ? "S" : "M"
-        if let tabV5 {
-            // Try the preferred app reader first. A refusal or cancellation stops the lookup.
-            try Task.checkCancellation()
-            if now() - started < budget {
+        // Core 1.1.9 tries video tab, single, dynamic and legacy, in that order.
+        // Visit each endpoint once before the older iOS readers.
+        let readers = [("A", singleTab, 1), ("V", singleV5, singleTab == nil ? 2 : 1),
+                       ("M", mobile, singleTab == nil ? 2 : 1), ("L", legacyMulti, 1),
+                       ("T", tabV5, 1), ("S", single, mobile == nil ? 2 : 1)]
+        for (label, reader, attempts) in readers {
+            guard let reader else { continue }
+            for attempt in 1...attempts {
+                try Task.checkCancellation()
+                guard now() - started < budget else { break }
                 do {
-                    switch try await tabV5(identity) {
-                    case .empty: receivedEmpty = true; trace.append("T=0B")
-                    case .invalid: receivedInvalid = true; trace.append("T=invalid")
+                    switch try await optionalRead({ [identity] in try await reader(identity) }) {
+                    case .empty:
+                        receivedEmpty = true
+                        trace.append(label + "=0B")
+                        if attempt < attempts, now() - started < budget {
+                            try await optionalRead(pause)
+                            continue
+                        }
+                    case .invalid:
+                        receivedInvalid = true
+                        trace.append(label + "=invalid")
                     case .model(let value):
                         do {
                             let track = try await use(value)
                             try Task.checkCancellation()
                             if successfulPlaybackIdentity == nil { successfulPlaybackIdentity = identity }
-                            trace.append("T=ok")
+                            trace.append(label + "=ok")
                             return track
-                        } catch is CancellationError { throw CancellationError()
-                        } catch { try Self.checkPlaybackStop(error); trace.append("T=unusable"); modelFailure = modelFailure ?? error }
+                        } catch {
+                            try Self.checkPlaybackStop(error)
+                            trace.append(label + "=unusable")
+                            modelFailure = modelFailure ?? error
+                        }
                     }
-                } catch is CancellationError { throw CancellationError()
-                } catch let error as PlaybackRefusal {
-                    forgetPlaybackIdentity(identity, after: error)
-                    trace.append(error.isBackoff ? "T=backoff" : "T=rejected")
-                    throw error
-                } catch { try Self.checkPlaybackStop(error); trace.append("T=failed"); recordFailure(error) }
-            }
-        }
-        if let primary = mobile ?? single {
-            // An empty body can be transient. Give the current episode one more read
-            // in the same session, leaving time for the existing fallback readers.
-            for attempt in 0..<2 {
-                try Task.checkCancellation()
-                guard now() - started < budget else { break }
-                var model: [String: Any]?
-                do {
-                    switch try await optionalRead({ [identity] in try await primary(identity) }) {
-                    case .empty:
-                        receivedEmpty = true
-                        trace.append(label + "=0B")
-                        guard attempt == 0, now() - started < budget else { break }
-                        try await pause()
-                        continue
-                    case .invalid: trace.append(label + "=invalid"); receivedInvalid = true
-                    case .model(let value): model = value
-                    }
-                } catch is CompatibilityWindowEnded { trace.append(label + "=budget"); break
-                } catch is CancellationError { throw CancellationError()
+                } catch is CompatibilityWindowEnded { trace.append(label + "=budget")
                 } catch let error as PlaybackRefusal {
                     forgetPlaybackIdentity(identity, after: error)
                     trace.append(label + (error.isBackoff ? "=backoff" : "=rejected"))
                     throw error
                 } catch { try Self.checkPlaybackStop(error); trace.append(label + "=failed"); recordFailure(error) }
-                if let model {
-                    do {
-                        let track = try await use(model)
-                        try Task.checkCancellation()
-                        if successfulPlaybackIdentity == nil { successfulPlaybackIdentity = identity }
-                        trace.append(label + "=ok")
-                        return track
-                    } catch is CancellationError { throw CancellationError()
-                    } catch let error as PlaybackRefusal { forgetPlaybackIdentity(identity, after: error); throw error
-                    } catch {
-                        try Self.checkPlaybackStop(error)
-                        trace.append(label + "=unusable")
-                        modelFailure = error
-                    }
-                }
-                break // Only an empty reply repeats the single endpoint.
+                break
             }
-        }
-        if mobile != nil, let single, now() - started < budget {
-            try Task.checkCancellation()
-            do {
-                switch try await optionalRead({ [identity] in try await single(identity) }) {
-                case .model(let model):
-                    do {
-                        let track = try await use(model)
-                        try Task.checkCancellation()
-                        if successfulPlaybackIdentity == nil { successfulPlaybackIdentity = identity }
-                        trace.append("S=ok"); return track
-                    } catch is CancellationError { throw CancellationError()
-                    } catch let error as PlaybackRefusal { throw error
-                    } catch { try Self.checkPlaybackStop(error); modelFailure = modelFailure ?? error; trace.append("S=unusable") }
-                case .empty: receivedEmpty = true; trace.append("S=0B")
-                case .invalid: receivedInvalid = true; trace.append("S=invalid")
-                }
-            } catch is CompatibilityWindowEnded { trace.append("S=budget")
-            } catch is CancellationError { throw CancellationError()
-            } catch let error as PlaybackRefusal { forgetPlaybackIdentity(identity, after: error); throw error
-            } catch { try Self.checkPlaybackStop(error); recordFailure(error); trace.append("S=failed") }
         }
         for route in routes {
             guard now() - started < budget else { break }
             try Task.checkCancellation()
-            if route.renewsIdentity {
-                do { identity = try await optionalRead(newIdentity); trace.append("new") }
-                catch is CompatibilityWindowEnded { break }
-                catch { try Self.checkPlaybackStop(error); hardFailure = error; trace.append("new=failed") }
-            }
-            try Task.checkCancellation()
-            guard now() - started < budget else { break }
             let label = (route.post ? "P:" : "G:") + (route.host == Self.playbackHost ? "b" : "hl")
             let model: [String: Any]
             do {
@@ -956,7 +924,7 @@ actor DramaAPI {
         if let hardFailure { throw hardFailure }
         guard guestEligible, let publicEpisode else {
             if let transientFailure { throw transientFailure }
-            if receivedEmpty && !receivedInvalid { throw HGError.message("播放服务返回空响应，原因尚未确认，请稍后重试") }
+            if receivedEmpty && !receivedInvalid { throw HGError.message("取流失败，播放服务返回空响应，请稍后重试") }
             throw HGError.message("服务暂未返回当前分集片源")
         }
         do {
@@ -968,8 +936,23 @@ actor DramaAPI {
         } catch {
             trace.append("W=failed")
             try Self.checkPlaybackStop(error)
-            throw error
+            let unavailable: Bool
+            if let failure = error as? PublicEpisodeSource.Failure, case .unavailable = failure {
+                unavailable = true
+            } else {
+                unavailable = false
+            }
+            throw CombinedPlaybackFailure(guestUnavailable: unavailable)
         }
+    }
+
+    static func shouldRetryPreview(after error: Error) -> Bool {
+        !(error is PlaybackRefusal || error is PublicEpisodeSource.Failure || error is CombinedPlaybackFailure)
+    }
+
+    struct CombinedPlaybackFailure: LocalizedError {
+        let guestUnavailable: Bool
+        var errorDescription: String? { "取流失败，请稍后重试" }
     }
 
     private struct CompatibilityWindowEnded: Error {}
@@ -979,6 +962,7 @@ actor DramaAPI {
     }
 
     struct PlaybackRefusal: LocalizedError {
+        var retryAt: Date? = nil
         let errorDescription: String?
         let isBackoff: Bool
         init(http: Int) {
@@ -989,6 +973,10 @@ actor DramaAPI {
             isBackoff = false
             errorDescription = "播放服务拒绝请求（错误码 \(code)），请稍后重试"
         }
+        init() {
+            isBackoff = false
+            errorDescription = "播放服务未授权播放当前分集"
+        }
         init(retryAfterStatus: Int) {
             isBackoff = true
             errorDescription = "播放服务要求稍后重试（HTTP \(retryAfterStatus)）"
@@ -997,8 +985,17 @@ actor DramaAPI {
 
     static func checkPlaybackBusinessRejection(_ data: Data) throws {
         guard let reply = try? ProtocolJSON.object(data) else { return }
+        try checkPlaybackBusinessRejection(reply)
+        try checkPlaybackBusinessRejection(ProtocolJSON.dictionary(reply["data"]))
+    }
+
+    static func checkPlaybackBusinessRejection(_ reply: [String: Any]) throws {
         let code = ProtocolJSON.integer(reply["code"] ?? reply["Code"])
         if [1003, 101144, 110001, 110002].contains(code) { throw PlaybackRefusal(code: code) }
+        for key in ["can_play", "has_permission"] {
+            let flag = ProtocolJSON.text(reply[key]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if flag == "false" || flag == "0" { throw PlaybackRefusal() }
+        }
     }
 
     /// One route's answer: a model, 0 bytes, or a body that is not a usable model response.
@@ -1017,32 +1014,38 @@ actor DramaAPI {
         return .model(ProtocolJSON.dictionary(ProtocolJSON.dictionary(ProtocolJSON.dictionary(response["data"])[episodeID])["video_model"]))
     }
 
-    /// video_tab 的 v5 无正文 GET 取源：2026-11-20 起 player/v1 的 v5 POST 与旧的签名
-    /// video_tab 都只回空正文，这条路径是当前唯一可用的（同步自 jackotom/hongguo-drama
-    /// 7.7 / hongguo-android PR #12）。响应为 `data.video_model_data[vid].video_model`，
-    /// 复用 `tabVideoModel` 解析。
-    private func readTabPlaybackV5(episodeID: String, identity: RegisteredIdentity) async throws -> PlaybackRead {
+    private func readSingleV5(episodeID: String, identity: RegisteredIdentity) async throws -> PlaybackRead {
+        let (request, body) = try await Self.singleV5Request(episodeID: episodeID, identity: identity,
+            signer: signer, now: Int64(Date().timeIntervalSince1970 * 1000))
+        let data = try await fetch(url: request.url, body: body, headers: request.headers, timeout: 8, playback: true)
+        return try Self.singlePlaybackRead(data, episodeID: episodeID)
+    }
+
+    private func readTabPlaybackV5(episodeID: String, identity: RegisteredIdentity, single: Bool) async throws -> PlaybackRead {
         let device = Self.mobileDevice(identity)
-        let signed = try await signer.signedPlaybackGetV5(baseURL: Self.videoTabV5URL,
-            query: try Self.videoTabV5Query(identity, episodeID: episodeID), device: device,
+        let signed = try await signer.signedPlaybackGetV5(baseURL: single ? Self.singleTabURL : Self.videoTabV5URL,
+            query: try Self.videoTabV5Query(identity, episodeID: episodeID, single: single), device: device,
             now: Int64(Date().timeIntervalSince1970 * 1000))
         var headers = signed.headers
         headers["User-Agent"] = Self.videoTabV5UserAgent
         headers["Accept"] = "application/json"
         let data = try await fetch(url: signed.url, body: nil, headers: headers, timeout: 8, playback: true)
         guard !data.isEmpty else { return .empty }
+        if single {
+            return try Self.singleTabVideoModel(data, episodeID: episodeID).map { .model($0) } ?? .invalid
+        }
         try Self.checkPlaybackBusinessRejection(data)
-        return try Self.tabVideoModel(data, episodeID: episodeID).map { .model($0) } ?? .invalid
+        return Self.tabVideoModel(data, episodeID: episodeID).map { .model($0) } ?? .invalid
     }
 
-    private func readMobilePlayback(episodeID: String, identity: RegisteredIdentity) async throws -> PlaybackRead {
-        let body = try Self.mobileBody(episodeID: episodeID)
-        let device = Self.mobileDevice(identity)
-        let signed = try await signer.signedPlaybackV5(baseURL: Self.mobileVideoURL,
+    private func readMobilePlayback(episodeID: String, identity: RegisteredIdentity, route: MultiModelRoute) async throws -> PlaybackRead {
+        let body = try Self.mobileBody(episodeID: episodeID, route: route)
+        let device = Self.deviceQuery(identity)
+        let signed = try await signer.signedPlaybackV5(baseURL: route.url,
             query: device.keys.sorted().map { [$0, device[$0]!] }, body: body, device: device,
             now: Int64(Date().timeIntervalSince1970 * 1000))
         var headers = signed.headers
-        headers["User-Agent"] = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)"
+        headers["User-Agent"] = Self.mobileUserAgent
         headers["Accept"] = "application/json"; headers["Content-Type"] = "application/json; charset=utf-8"
         headers["Content-Encoding"] = "gzip"
         let data = try await fetch(url: signed.url, body: body, headers: headers, timeout: 8, playback: true)
@@ -1054,8 +1057,7 @@ actor DramaAPI {
     // Synchronized from LiuWQ0809/hongguo-android commits 675f895, 10bda56 and 1765bfa (2026-11-11, GPL-3.0-only).
 
     static let singleVideoPath = "/novel/player/video_model/v1/"
-    static let singleUserAgent = "com.phoenix.read/73532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; "
-        + "Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
+    static let singleUserAgent = PlaybackRequestProfile.mobileUserAgent
 
     private func readSinglePlayback(episodeID: String, identity: RegisteredIdentity) async throws -> PlaybackRead {
         let body = try Self.singleBody(episodeID: episodeID)
@@ -1066,24 +1068,23 @@ actor DramaAPI {
                        "x-xs-from-web":"0", "sdk-version":"2"]
         headers.merge(try PlayerSign.headers(query: query, body: body, nowMs: now, deviceID: identity.deviceID)) { $1 }
         let data = try await fetch(url: url, body: body, headers: headers, timeout: 8, playback: true)
+        return try Self.singlePlaybackRead(data, episodeID: episodeID)
+    }
+
+    static func singlePlaybackRead(_ data: Data, episodeID: String) throws -> PlaybackRead {
+        try Task.checkCancellation()
         guard !data.isEmpty else { return .empty }
-        try Self.checkPlaybackBusinessRejection(data)
-        return Self.singleVideoModel(data).map { .model($0) } ?? .invalid
+        return try Self.singleTabVideoModel(data, episodeID: episodeID).map { .model($0) } ?? .invalid
     }
 
     static func singleBody(episodeID: String) throws -> Data {
         try ProtocolJSON.data(["video_id":episodeID, "content_type":1, "biz_param":["need_all_video_definition":true, "video_platform":3]])
     }
 
-    /// The 7.3.5.32 player profile with keys sorted; the signature covers exactly this query string.
+    /// The shared player profile with keys sorted; the signature covers exactly this query string.
     static func singleQuery(_ identity: RegisteredIdentity, nowMs: Int64) -> String {
-        var q = PlaybackRegistration.deviceProfile
-        for name in ["host_abi", "dragon_device_type", "pv_player", "compliance_status", "need_personal_recommend", "player_so_load", "is_android_pad_screen"] {
-            q.removeValue(forKey: name)
-        }
-        for name in ["version_code", "manifest_version_code", "update_version_code"] { q[name] = "73532" }
-        q["version_name"] = "7.3.5.32"
-        q["device_id"] = identity.deviceID; q["iid"] = identity.installID; q["_rticket"] = String(nowMs)
+        var q = deviceQuery(identity)
+        q["_rticket"] = String(nowMs)
         return q.keys.sorted().map { "\(formEncode($0))=\(formEncode(q[$0]!))" }.joined(separator: "&")
     }
 
@@ -1094,10 +1095,18 @@ actor DramaAPI {
         return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 
-    /// `data.video_model` as an object, a JSON string or Base64 JSON, when `code` is 0; else nil.
+    /// Prefer the nested model. Only use the direct list if the nested field is missing or null.
     static func singleVideoModel(_ data: Data) -> [String: Any]? {
         guard let root = try? ProtocolJSON.object(data), ProtocolJSON.integer(root["code"] ?? root["Code"] ?? -1) == 0 else { return nil }
-        var raw = ProtocolJSON.dictionary(root["data"])["video_model"]
+        return singleVideoModel(ProtocolJSON.dictionary(root["data"]))
+    }
+
+    static func singleVideoModel(_ entry: [String: Any]) -> [String: Any]? {
+        var raw = entry["video_model"]
+        if raw == nil || raw is NSNull {
+            guard entry["video_list"] is [Any] || entry["video_list"] is [String: Any] else { return nil }
+            return entry
+        }
         if let text = raw as? String {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             let json = trimmed.hasPrefix("{") ? Data(trimmed.utf8) : Data(base64Encoded: trimmed)
@@ -1107,9 +1116,9 @@ actor DramaAPI {
         return model.isEmpty ? nil : model
     }
 
-    struct PlaybackRoute: Sendable, Equatable { let post: Bool; let host: String; let renewsIdentity: Bool }
-    static let playbackRoutes = [PlaybackRoute(post: false, host: playbackHost, renewsIdentity: false), PlaybackRoute(post: true, host: playbackHost, renewsIdentity: false),
-                                 PlaybackRoute(post: false, host: playbackHost, renewsIdentity: true), PlaybackRoute(post: true, host: playbackRetryHost, renewsIdentity: false)]
+    struct PlaybackRoute: Sendable, Equatable { let post: Bool; let host: String }
+    static let playbackRoutes = [PlaybackRoute(post: false, host: playbackHost), PlaybackRoute(post: true, host: playbackHost),
+                                 PlaybackRoute(post: true, host: playbackRetryHost)]
 
     /// The identity goes into both the query and the signature, and the signature covers the exact final query.
     private func signedPlaybackRequest(route: PlaybackRoute, episodeID: String, body: Data, identity: RegisteredIdentity) async throws -> SignedProtocolRequest {
@@ -1122,13 +1131,13 @@ actor DramaAPI {
 
     /// The official player's version, in the query and in the signature alike.
     static func playbackDevice(_ identity: RegisteredIdentity) -> [String: String] {
-        identity.device.merging(["version_code":"73932", "manifest_version_code":"73932", "update_version_code":"73932", "pv_player":"73932", "version_name":"7.3.9.32"]) { $1 }
+        deviceQuery(identity)
     }
 
     static func playbackQuery(_ device: [String: String]) -> [[String]] {
         let order = ["iid", "device_id", "ac", "channel", "aid", "app_name", "version_code", "version_name", "device_platform", "os", "ssmix", "device_type",
                      "device_brand", "language", "os_api", "os_version", "manifest_version_code", "resolution", "dpi", "update_version_code", "host_abi",
-                     "dragon_device_type", "pv_player", "compliance_status", "need_personal_recommend", "player_so_load", "is_android_pad_screen", "cdid"]
+                     "dragon_device_type", "pv_player", "compliance_status", "need_personal_recommend", "player_so_load", "is_android_pad_screen", "cdid", "rom_version", "klink_egdi"]
         return order.compactMap { name in device[name].map { [name, $0] } }
     }
 

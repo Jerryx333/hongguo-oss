@@ -87,6 +87,10 @@ private func check(_ condition: Bool, _ label: String) throws {
         let playback = try await ProgressivePlayback.make(source: source)
         try await loopbackChecks()
         try watchdogChecks()
+        pictureInPictureHandoffMarksInlineFirstFrame()
+        inlineFirstFrameIsRetriedWhenItemBecomesReady()
+        pictureInPicturePreparationFailureAllowsRetryAfterDelay()
+        explicitLoadAdoptsOnlyTheRequestedQueuedEpisode()
 
         // Read out of order, across AES sample and HTTP block boundaries, plus repaired tail moov.
         for offset in [fixture.offsets[0] + 3, fixture.offsets[90] + 7, fixture.offsets[179], ProgressiveCache.blockSize - 17, fixture.encrypted.count - 200] {

@@ -49,10 +49,24 @@ final class PlayerSession: ObservableObject {
     private var seeking = false
     private var pendingRate: Float?
     private var output: AVPlayerItemVideoOutput?
+    private weak var installedItem: AVPlayerItem?
     private let imageContext = CIContext()
     @Published private(set) var transitionFrame: UIImage?
     private var fadingFrame: UIImage?
     var transitionCoverFrame: UIImage? { fadingFrame ?? transitionFrame }
+    private var pictureInPicture = false
+    private var pipPreparation: Task<Void, Never>?
+    private var pipPreparationRetry = PictureInPicturePreparationRetry()
+    var surfaceDisplayed: (() -> Bool)?
+    private var pipBoundary: Task<Void, Never>?
+    private var pipStartRecovery: Task<Void, Never>?
+    private var queuedNext: QueuedNext?
+    private struct QueuedNext {
+        let item: AVPlayerItem
+        let track: VideoTrack
+        let stream: ProgressivePlayback?
+        let localURL: URL?
+    }
     private var warmed: Warmed?
     private var measurement: SwipeMeasurement?
     private var switchStarted: (target: Int, time: TimeInterval)?
@@ -194,6 +208,7 @@ final class PlayerSession: ObservableObject {
 
     private func load(index target: Int, startAt: Double?, recovery: VideoTrack?, recovering: Bool = false) {
         guard detail.episodes.indices.contains(target), !stopped else { return }
+        if startAt == nil, recovery == nil, !recovering, adoptQueuedNext(requestedIndex: target) { return }
         if !recovering {
             watchdog = PlaybackWatchdog()
             if target != index {
@@ -407,15 +422,17 @@ final class PlayerSession: ObservableObject {
         }
     }
 
-    private func install(item: AVPlayerItem, startAt: Double, ticket: UUID, prepared: AVPlayer? = nil, local: Bool = false) {
+    private func install(item: AVPlayerItem, startAt: Double, ticket: UUID, prepared: AVPlayer? = nil, local: Bool = false, preservePause: Bool = false) {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
-        let next = prepared ?? AVPlayer(playerItem: item)
+        let next = prepared ?? AVQueuePlayer(items: [item])
+        let shouldPlay = !preservePause || !pausedByUser
         next.isMuted = false
         next.automaticallyWaitsToMinimizeStalling = !local
         let videoOutput = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
         item.add(videoOutput)
         output = videoOutput
+        installedItem = item
         player = next; preparing = false; buffering = !local
         observations.append(item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             Task { @MainActor in
@@ -423,6 +440,7 @@ final class PlayerSession: ObservableObject {
                 if item.status == .failed { await self.playbackFailed(); return }
                 let length = item.duration.seconds
                 if length.isFinite && length > 0 { self.duration = length }
+                self.refreshFirstFrame(ticket: ticket)
             }
         })
         observations.append(item.observe(\.presentationSize, options: [.initial, .new]) { [weak self] item, _ in
@@ -433,6 +451,7 @@ final class PlayerSession: ObservableObject {
             let playedAt = change.newValue == .playing || player.timeControlStatus == .playing ? SwipeTiming.now : nil
             Task { @MainActor in
                 guard let self, self.playID == ticket else { return }
+                guard player.currentItem === item else { self.adoptQueuedNext(); return }
                 if let playedAt { self.measurement?.playing(at: playedAt) }
                 self.isPlaying = player.timeControlStatus == .playing
                 self.buffering = (!local || self.rendered) && player.timeControlStatus == .waitingToPlayAtSpecifiedRate
@@ -445,22 +464,34 @@ final class PlayerSession: ObservableObject {
                 await self.samplePlayback()
             }
         })
-        periodic = next.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] time in
+        periodic = next.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self, weak next] _ in
             Task { @MainActor in
                 guard let self, self.playID == ticket else { return }
-                let now = time.seconds
+                guard next?.currentItem === item else { self.adoptQueuedNext(); return }
+                let now = item.currentTime().seconds
                 if now.isFinite { self.position = max(0, now) }
                 self.updateWarmDownload()
                 let total = self.player?.currentItem?.duration.seconds ?? 0
                 if total.isFinite && total > 0 { self.duration = total }
                 if Date().timeIntervalSince(self.lastSave) > 5 { self.saveProgress() }
+                self.preparePictureInPictureNext()
+                self.refreshFirstFrame(ticket: ticket)
             }
         }
         notifications.append(NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in Task { @MainActor in guard let self, self.playID == ticket else { return }; self.ended() } })
         notifications.append(NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in Task { @MainActor in guard let self, self.playID == ticket else { return }; await self.playbackFailed() } })
         notifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in self?.pause(); self?.saveProgress(flush: true) } })
-        if startAt == 0 { setRate(app.speed) }
-        else { seek(to: startAt, then: app.speed) }
+        if let queue = next as? AVQueuePlayer {
+            queue.actionAtItemEnd = .pause
+            observations.append(queue.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor in
+                    guard let self, self.playID == ticket else { return }
+                    self.adoptQueuedNext()
+                }
+            })
+        }
+        if startAt == 0 { setRate(shouldPlay ? app.speed : 0) }
+        else { seek(to: startAt, then: shouldPlay ? app.speed : 0) }
         watchdogTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
@@ -515,6 +546,7 @@ final class PlayerSession: ObservableObject {
 
     private func samplePlayback() async {
         guard let player, error == nil, !recoveryPending else { return }
+        if player.currentItem !== installedItem { adoptQueuedNext(); return }
         let waiting = player.timeControlStatus == .waitingToPlayAtSpecifiedRate && !pausedByUser && !finished && !scrubbing && !seeking && !resumeAfterGesture
         let uptime = ProcessInfo.processInfo.systemUptime
         if player.timeControlStatus == .playing { measurement?.playing(at: uptime) }
@@ -578,8 +610,17 @@ final class PlayerSession: ObservableObject {
                                                  duration: ProcessInfo.processInfo.systemUptime - uptime, action: action))
     }
 
-    func firstFrame(ticket: UUID, at time: TimeInterval) {
-        guard ticket == playID, !rendered, let player, !stopped else { return }
+    private func refreshFirstFrame(ticket: UUID) {
+        guard !rendered else { return }
+        firstFrame(ticket: ticket, at: SwipeTiming.now, surfaceDisplayed: surfaceDisplayed?() == true)
+    }
+
+    func firstFrame(ticket: UUID, at time: TimeInterval, surfaceDisplayed: Bool = true) {
+        guard ticket == playID, !rendered, error == nil, let player, !stopped,
+              let item = installedItem, player.currentItem === item,
+              PlayerSessionPolicy.canMarkFirstFrame(ready: item.status == .readyToPlay, preparing: preparing,
+                  surfaceDisplayed: surfaceDisplayed, pictureInPicture: pictureInPicture,
+                  position: item.currentTime().seconds) else { return }
         fadingFrame = transitionFrame
         rendered = true; buffering = false
         if player.timeControlStatus == .playing { measurement?.playing() }
@@ -602,7 +643,7 @@ final class PlayerSession: ObservableObject {
     }
 
     func toggle() { if finished { load(index: index, startAt: 0) } else if isPlaying || (player?.rate ?? 0) > 0 { pause() } else { pausedByUser = false; endHold(); endMessage = nil; currentStream?.resume(); setRate(app.speed); startWarmup() } }
-    func pause() { pausedByUser = true; updateWarmDownload(); endHold(); setRate(0); currentStream?.pause(); isPlaying = false; saveProgress(flush: true) }
+    func pause() { pausedByUser = true; player?.pause(); adoptQueuedNext(); updateWarmDownload(); endHold(); setRate(0); currentStream?.pause(); isPlaying = false; saveProgress(flush: true) }
     /// A drag across the full width moves through the whole episode, or through this much of a longer one.
     nonisolated static let dragSeekSpan: Double = 180
     /// Where a sideways drag of `fraction` of the width (negative to the left) lands from `start`, held a second short of the end.
@@ -625,7 +666,7 @@ final class PlayerSession: ObservableObject {
     func endHold() { guard holding else { return }; holding = false; if (player?.rate ?? 0) > 0 { setRate(app.speed) } }
     func setSeeking(_ editing: Bool) {
         endHold()
-        if editing { previewPosition = position; scrubbing = true }
+        if editing { pipStartRecovery?.cancel(); previewPosition = position; scrubbing = true }
         else { scrubbing = false; finished = false; endMessage = nil; currentStream?.seek(); seek(to: previewPosition); position = previewPosition; saveProgress() }
         updateWarmDownload()
     }
@@ -655,6 +696,10 @@ final class PlayerSession: ObservableObject {
     }
     func retry() { load(index: index, startAt: position) }
     func suspend() {
+        pausedByUser = true
+        player?.pause()
+        adoptQueuedNext()
+        cancelPictureInPictureNext()
         resumeAfterGesture = false; pause(); saveProgress(flush: true); cancelWarm()
         transitionFrame = nil; fadingFrame = nil
         if preparing { requestTask?.cancel(); playID = UUID(); preparing = false; error = "播放准备已暂停，回到前台后可重试。" }
@@ -665,14 +710,193 @@ final class PlayerSession: ObservableObject {
         if allowed { startWarmup() }
         else { cancelWarm(); cancelEpisodeAddresses() }
     }
-    func qualityChanged() { cancelWarm(); cancelEpisodeAddresses(); prefetched.removeAll(); Self.clearDetailSeed(); startWarmup() }
-    func preferencesChanged() { if app.preloadNext { startWarmup() } else { cancelWarm() } }
+    func qualityChanged() { adoptQueuedNext(); cancelPictureInPictureNext(); cancelWarm(); cancelEpisodeAddresses(); prefetched.removeAll(); Self.clearDetailSeed(); startWarmup() }
+    func preferencesChanged() {
+        if app.preloadNext { startWarmup() } else { cancelWarm() }
+        if !app.autoNext { adoptQueuedNext(); cancelPictureInPictureNext() }
+        else { preparePictureInPictureNext() }
+    }
+
+    func setPictureInPicture(_ active: Bool) {
+        pictureInPicture = active
+        if active { preparePictureInPictureNext() }
+        else { adoptQueuedNext(); cancelPictureInPictureNext() }
+    }
+
+    private func preparePictureInPictureNext() {
+        let target = index + 1
+        guard pictureInPicture, app.autoNext, !stopped, !pausedByUser, !finished, rendered,
+              duration > 0, duration - position <= 15 * Double(app.speed),
+              detail.episodes.indices.contains(target), queuedNext == nil, pipPreparation == nil,
+              pipPreparationRetry.allowsAttempt(at: ProcessInfo.processInfo.systemUptime),
+              let queue = player as? AVQueuePlayer, let current = queue.currentItem else { return }
+        let id = detail.episodes[target].id
+        let seriesID = detail.drama.id
+        let ticket = playID
+        let local = warmed?.index == target ? warmed : nil
+        let preparation = nextPreparation?.index == target ? nextPreparation : nil
+        pipPreparation = Task { [weak self, weak queue] in
+            guard let self else { return }
+            var result: QueuedNext?
+            defer {
+                if !Task.isCancelled, self.playID == ticket {
+                    self.pipPreparation = nil
+                    if self.queuedNext == nil {
+                        self.pipPreparationRetry.failed(at: ProcessInfo.processInfo.systemUptime)
+                    }
+                }
+                if let result {
+                    result.stream?.close()
+                    if let url = result.localURL { Task { await self.mediaPreparer.unpin(url) } }
+                }
+            }
+            guard let queue else { return }
+            do {
+                if let local {
+                    await mediaPreparer.pin(local.url)
+                    result = QueuedNext(item: AVPlayerItem(url: local.url), track: local.track, stream: nil, localURL: local.url)
+                } else {
+                    await preparation?.task?.value
+                    try Task.checkCancellation()
+                    let track: VideoTrack
+                    if let entry = preparation?.entry, entry.deadline > Date() { track = entry.track }
+                    else { track = try await DramaAPI.shared.track(episodeID: id, seriesID: seriesID) }
+                    let source = try await Self.openIndex(track: track, episodeID: id, seriesID: seriesID, cache: blockCache)
+                    do {
+                        let stream = try await ProgressivePlayback.make(source: source)
+                        let item = AVPlayerItem(url: stream.url)
+                        item.preferredForwardBufferDuration = 3
+                        result = QueuedNext(item: item, track: track, stream: stream, localURL: nil)
+                    } catch {
+                        await source.close()
+                        throw error
+                    }
+                }
+                guard let candidate = result, !Task.isCancelled, self.playID == ticket, self.pictureInPicture,
+                      self.app.autoNext, queue.currentItem === current, queue.canInsert(candidate.item, after: current) else { return }
+                self.queuedNext = candidate
+                result = nil
+                queue.insert(candidate.item, after: current)
+                queue.actionAtItemEnd = .advance
+            } catch {
+                // The ordinary next-episode load remains available if the queue could not be prepared.
+            }
+        }
+    }
+
+    @discardableResult
+    private func adoptQueuedNext(requestedIndex: Int? = nil) -> Bool {
+        guard PlayerSessionPolicy.canAdoptQueuedNext(current: index, requested: requestedIndex),
+              let next = queuedNext, let queue = player as? AVQueuePlayer,
+              queue.currentItem === next.item, !stopped else { return false }
+        queuedNext = nil
+        let target = index + 1
+        recordEpisodeEnd()
+        finishStall(action: "画中画自动换集")
+        cancelPictureInPictureNext()
+        cancelWarm()
+        cancelEpisodeAddresses()
+        releasePlayer(keeping: queue)
+        index = target
+        playID = UUID()
+        watchdog = PlaybackWatchdog()
+        retrying = false; recoveryPending = false; finished = false; rendered = false
+        error = nil; endMessage = nil; duration = 0; position = 0; previewPosition = 0
+        scrubbing = false; lastForegroundMiss = -.infinity
+        currentTrack = next.track; currentStream = next.stream; currentURL = next.localURL
+        progress = next.stream == nil ? 1 : 0
+        stage = next.stream == nil ? "已读取缓存" : "边下边播"
+        measurement = nil
+        if !app.autoNext || resumeAfterGesture { pausedByUser = true }
+        resumeAfterGesture = false
+        let ticket = playID
+        install(item: next.item, startAt: 0, ticket: ticket, prepared: queue, local: next.localURL != nil, preservePause: true)
+        if next.localURL != nil { watchPictureInPictureStart(ticket: ticket) }
+        if let source = next.stream?.source {
+            cacheTask = Task { [weak self] in
+                guard let self, self.playID == ticket, !Task.isCancelled else { return }
+                await source.activate(readAhead: self.foregroundReadAhead) { [weak self] _, fraction in
+                    Task { @MainActor in
+                        guard let self, self.playID == ticket, fraction.isFinite else { return }
+                        self.progress = min(max(fraction, 0), 1)
+                    }
+                }
+            }
+        }
+        startWarmup()
+        return true
+    }
+
+    private func watchPictureInPictureStart(ticket: UUID, retried: Bool = false) {
+        pipStartRecovery = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, !Task.isCancelled, self.playID == ticket, self.pictureInPicture,
+                  !self.stopped, !self.pausedByUser, !self.scrubbing, !self.seeking,
+                  !self.resumeAfterGesture, !self.finished, self.error == nil,
+                  let queue = self.player as? AVQueuePlayer, queue.currentItem === self.installedItem,
+                  queue.timeControlStatus != .paused, !(queue.currentTime().seconds >= 0.05),
+                  let url = self.currentURL else { return }
+            if retried {
+                self.pause()
+                self.buffering = false
+                self.error = "下一集未能开始播放，请重试。"
+                return
+            }
+            self.currentURL = nil
+            self.releasePlayer(keeping: queue)
+            let replacement = AVPlayerItem(url: url)
+            queue.removeAllItems()
+            queue.insert(replacement, after: nil)
+            self.playID = UUID()
+            self.rendered = false
+            self.currentURL = url
+            self.install(item: replacement, startAt: 0, ticket: self.playID, prepared: queue, local: true, preservePause: true)
+            self.watchPictureInPictureStart(ticket: self.playID, retried: true)
+        }
+    }
+
+    private func cancelPictureInPictureNext() {
+        pipPreparation?.cancel(); pipPreparation = nil
+        pipPreparationRetry = PictureInPicturePreparationRetry()
+        pipBoundary?.cancel(); pipBoundary = nil
+        pipStartRecovery?.cancel(); pipStartRecovery = nil
+        if let queue = player as? AVQueuePlayer {
+            queue.actionAtItemEnd = .pause
+            if let next = queuedNext, queue.currentItem !== next.item { queue.remove(next.item) }
+        }
+        if let next = queuedNext {
+            next.stream?.close()
+            if let url = next.localURL { Task { await mediaPreparer.unpin(url) } }
+        }
+        queuedNext = nil
+    }
 
     private func ended() {
+        if let queuedNext, let queue = player as? AVQueuePlayer {
+            if queue.currentItem === queuedNext.item { adoptQueuedNext(); return }
+            let ticket = playID
+            pipBoundary?.cancel()
+            pipBoundary = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, self.playID == ticket, !Task.isCancelled else { return }
+                if queue.currentItem === queuedNext.item { self.adoptQueuedNext() }
+                else { self.cancelPictureInPictureNext(); self.finishEpisode() }
+            }
+            return
+        }
+        finishEpisode()
+    }
+
+    private func recordEpisodeEnd() {
         if rendered { AccountService.shared.observePlayback(drama: detail.drama, episode: episode, position: duration, duration: duration, token: accountToken, force: true) }
-        endHold(); currentStream?.pause(); isPlaying = false; position = 0; finished = true
         if recordsLocalHistory { app.library.updatePosition(dramaID: detail.drama.id, episodeID: episode.id, position: 0); app.library.flush() }
-        if index + 1 < detail.episodes.count { if app.autoNext { next() } else { endMessage = "本集已播完，上滑观看下一集" } }
+    }
+
+    private func finishEpisode() {
+        guard !finished else { return }
+        recordEpisodeEnd()
+        endHold(); currentStream?.pause(); isPlaying = false; position = 0; finished = true
+        if index + 1 < detail.episodes.count { if app.autoNext && !pausedByUser { next() } else { endMessage = "本集已播完，上滑观看下一集" } }
         else { endMessage = "已播完最后一集"; Task { await advanceSeason() } }
     }
 
@@ -821,7 +1045,7 @@ final class PlayerSession: ObservableObject {
             await mediaPreparer.unpin(local)
             throw CancellationError()
         }
-        let player = AVPlayer(playerItem: AVPlayerItem(url: local))
+        let player = AVQueuePlayer(items: [AVPlayerItem(url: local)])
         player.isMuted = true
         player.automaticallyWaitsToMinimizeStalling = false
         warmed = Warmed(index: preparation.index, url: local, player: player, track: entry.track,
@@ -898,7 +1122,7 @@ final class PlayerSession: ObservableObject {
 
     private func saveProgress(flush: Bool = false) {
         guard rendered, !finished else { return }
-        let value = player?.currentTime().seconds ?? position
+        let value = installedItem?.currentTime().seconds ?? position
         let current = value.isFinite ? max(0, value) : position
         if recordsLocalHistory {
             app.library.updatePosition(dramaID: detail.drama.id, episodeID: episode.id, position: current)
@@ -908,17 +1132,21 @@ final class PlayerSession: ObservableObject {
         lastSave = Date()
     }
 
-    private func releasePlayer() {
+    private func releasePlayer(keeping queue: AVQueuePlayer? = nil) {
+        cancelPictureInPictureNext()
         watchdogTask?.cancel(); watchdogTask = nil
         cacheTask?.cancel(); cacheTask = nil
         seekID = UUID(); seeking = false; pendingRate = nil
         player?.currentItem?.cancelPendingSeeks()
-        endHold(); player?.pause()
-        if let output { player?.currentItem?.remove(output) }
+        endHold()
+        if queue == nil { player?.pause() }
+        if let output { installedItem?.remove(output) }
+        installedItem = nil
         output = nil
         if let periodic, let player { player.removeTimeObserver(periodic) }; periodic = nil
         observations.removeAll(); notifications.forEach { NotificationCenter.default.removeObserver($0) }; notifications.removeAll()
-        player?.replaceCurrentItem(with: nil); player = nil; isPlaying = false; buffering = false
+        if queue == nil { player?.replaceCurrentItem(with: nil); player = nil }
+        isPlaying = false; buffering = false
         currentStream?.close(); currentStream = nil
         if let url = currentURL { Task { await mediaPreparer.unpin(url) } }; currentURL = nil
     }

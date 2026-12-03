@@ -397,7 +397,7 @@ final class FeedPreview: ObservableObject {
                 self.foregroundLoading = false
                 if continuation == nil { self.addresses[drama.id] = nil }
                 self.pump()
-                if retry, !(error is DramaAPI.PlaybackRefusal), !(error is PublicEpisodeSource.Failure) {
+                if retry, DramaAPI.shouldRetryPreview(after: error) {
                     try? await Task.sleep(for: .seconds(2))
                     guard self.ticket == token, !Task.isCancelled else { return }
                     self.play(drama, retry: false)

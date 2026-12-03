@@ -95,3 +95,42 @@ func watchdogChecks() throws {
     precondition(track.playbackExpiry == now && track.prefetchDeadline(now: now) == now)
     print("PASS watchdog timing, progress, pause, recovery budget and 60-second expiry margin")
 }
+
+func pictureInPictureHandoffMarksInlineFirstFrame() {
+    precondition(PlayerSessionPolicy.canMarkFirstFrame(ready: true, preparing: false,
+        surfaceDisplayed: true, pictureInPicture: false, position: 0))
+    precondition(!PlayerSessionPolicy.canMarkFirstFrame(ready: true, preparing: false,
+        surfaceDisplayed: false, pictureInPicture: false, position: 2))
+    precondition(PlayerSessionPolicy.canMarkFirstFrame(ready: true, preparing: false,
+        surfaceDisplayed: false, pictureInPicture: true, position: 2))
+    print("PASS pictureInPictureHandoffMarksInlineFirstFrame")
+}
+
+func inlineFirstFrameIsRetriedWhenItemBecomesReady() {
+    precondition(!PlayerSessionPolicy.canMarkFirstFrame(ready: false, preparing: false,
+        surfaceDisplayed: true, pictureInPicture: false, position: 0))
+    precondition(!PlayerSessionPolicy.canMarkFirstFrame(ready: true, preparing: true,
+        surfaceDisplayed: true, pictureInPicture: false, position: 0))
+    precondition(PlayerSessionPolicy.canMarkFirstFrame(ready: true, preparing: false,
+        surfaceDisplayed: true, pictureInPicture: false, position: 0))
+    print("PASS inlineFirstFrameIsRetriedWhenItemBecomesReady")
+}
+
+func pictureInPicturePreparationFailureAllowsRetryAfterDelay() {
+    var retry = PictureInPicturePreparationRetry()
+    precondition(retry.allowsAttempt(at: 10))
+    retry.failed(at: 10)
+    precondition(!retry.allowsAttempt(at: 12.9))
+    precondition(retry.allowsAttempt(at: 13))
+    retry.failed(at: 13)
+    precondition(!retry.allowsAttempt(at: 13.5))
+    print("PASS pictureInPicturePreparationFailureAllowsRetryAfterDelay")
+}
+
+func explicitLoadAdoptsOnlyTheRequestedQueuedEpisode() {
+    precondition(!PlayerSessionPolicy.canAdoptQueuedNext(current: 3, requested: 3))
+    precondition(!PlayerSessionPolicy.canAdoptQueuedNext(current: 3, requested: 5))
+    precondition(PlayerSessionPolicy.canAdoptQueuedNext(current: 3, requested: 4))
+    precondition(PlayerSessionPolicy.canAdoptQueuedNext(current: 3, requested: nil))
+    print("PASS explicitLoadAdoptsOnlyTheRequestedQueuedEpisode")
+}

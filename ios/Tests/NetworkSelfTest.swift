@@ -4,7 +4,43 @@ import Foundation
 import JavaScriptCore
 
 @main struct NetworkSelfTest {
+    static func checkPlaybackRegistration() throws {
+        let now = Date(timeIntervalSince1970: 0)
+        func parse(_ status: Int, _ body: String, retry: String? = nil) throws -> (String, String, [String: Any]) {
+            let response = HTTPURLResponse(url: URL(string: "https://example.com")!, statusCode: status,
+                httpVersion: nil, headerFields: retry.map { ["Retry-After": $0] })!
+            return try PlaybackRegistration.registrationResponse(Data(body.utf8), http: response, now: now)
+        }
+        let valid = #"{"device_id_str":"123","install_id":"456"}"#
+        let (device, install, _) = try parse(200, valid)
+        precondition(device == "123" && install == "456")
+        for (status, retry, seconds) in [(401, "", 10), (403, "", 10), (429, "60", 60),
+                                          (503, "Thu, 01 Jan 1970 00:00:30 GMT", 30), (429, "invalid", 10)] {
+            do { _ = try parse(status, valid, retry: retry); fatalError("Registration refusal ignored") }
+            catch let refusal as DramaAPI.PlaybackRefusal {
+                precondition(refusal.isBackoff == (status == 429 || status == 503))
+                precondition(refusal.localizedDescription.contains("HTTP \(status)"))
+                var cooldown = PlaybackRegistration.Cooldown()
+                cooldown.record(refusal, now: now)
+                cooldown.record(URLError(.timedOut), now: now)
+                do { try cooldown.check(now: now.addingTimeInterval(Double(seconds - 1))); fatalError("Early retry") }
+                catch is DramaAPI.PlaybackRefusal {}
+                try cooldown.check(now: now.addingTimeInterval(Double(seconds)))
+            }
+        }
+        do { _ = try parse(200, #"{"code":1003}"#); fatalError("Business refusal ignored") }
+        catch is DramaAPI.PlaybackRefusal {}
+        for (status, body, reason) in [(502, "private", "HTTP 502"), (200, "", "空响应"),
+                                       (200, "private", "格式无效"), (200, #"{"device_id":"0"}"#, "有效设备信息")] {
+            do { _ = try parse(status, body); fatalError("Invalid registration accepted") }
+            catch let error as HGError {
+                precondition(error.localizedDescription.contains(reason) && !error.localizedDescription.contains("private"))
+            }
+        }
+    }
+
     static func main() async throws {
+        try checkPlaybackRegistration()
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let resources = root.appendingPathComponent("Sources/Networking")
         let fixtures = try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("Tests/Fixtures/SigningOracle.json"))) as! [[String: Any]]
@@ -221,7 +257,10 @@ import JavaScriptCore
         precondition(value(signedQuery0, "device_id") == registered.deviceID && value(signedQuery0, "iid") == registered.installID)
         precondition(value(signedQuery0, "version_code") == "74332" && value(signedQuery0, "version_name") == "7.4.3.32" && value(signedQuery0, "pv_player") == "74332")
         precondition(signedQuery0.filter { $0.name == "_rticket" }.count == 1 && signs.values[0].2["version_name"] == "7.4.3.32")
-        precondition(signedRequests[0].value(forHTTPHeaderField: "User-Agent")!.hasPrefix("com.phoenix.read/74332"))
+        precondition(signedRequests[0].value(forHTTPHeaderField: "User-Agent") == PlaybackRequestProfile.mobileUserAgent)
+        for (key, expected) in PlaybackRequestProfile.parameters {
+            precondition(value(signedQuery0, key) == expected && signs.values[0].2[key] == expected, "Feed/signature profile mismatch: \(key)")
+        }
         precondition(signedRequests[0].value(forHTTPHeaderField: "Cookie") == registered.appDeviceCookie)
         // The cell continuation uses the server cursor and filter_ids.
         var continued = entry.cursor; continued.filterIDs = ["7600000000000000101"]
@@ -318,7 +357,7 @@ import JavaScriptCore
         let playbackQuery = DramaAPI.playbackQuery(playbackDevice)
         precondition(Dictionary(uniqueKeysWithValues: playbackQuery.map { ($0[0], $0[1]) }) == playbackDevice, "playback query carries every device field")
         precondition(playbackQuery.first == ["iid","9999999999999999998"] && playbackQuery[1] == ["device_id","9999999999999999999"])
-        precondition(playbackDevice["version_name"] == "7.3.9.32" && playbackDevice["version_code"] == "73932" && playbackDevice["pv_player"] == "73932")
+        precondition(playbackDevice["version_name"] == "7.4.3.32" && playbackDevice["version_code"] == "74332" && playbackDevice["pv_player"] == "74332")
         let tabQuery = DramaAPI.tabVideoQuery(episodeID: "7600000000000000001").map { URLQueryItem(name: $0[0], value: $0[1]) }
         for (name, expected) in [("video_id","7600000000000000001"),("video_id_type","0"),("device_level","1"),("need_all_video_definition","1"),
                                  ("need_mp4_align","0"),("use_os_player","0"),("video_platform","1024"),("source","0"),("from_video_id","")] {
@@ -327,7 +366,7 @@ import JavaScriptCore
         let postHeaders = DramaAPI.playbackHeaders(identity, post: true), getHeaders = DramaAPI.playbackHeaders(identity, post: false)
         precondition(postHeaders["Cookie"] == "install_id=1; ttreq=2" && getHeaders["Cookie"] == "install_id=1; ttreq=2")
         precondition(postHeaders["Content-Type"] == "application/json; charset=utf-8" && getHeaders["Content-Type"] == nil)
-        precondition(DramaAPI.playbackRoutes.map(\.post) == [false, true, false, true] && DramaAPI.playbackRoutes.map(\.renewsIdentity) == [false, false, true, false])
+        precondition(DramaAPI.playbackRoutes.map(\.post) == [false, true, true])
         precondition(DramaAPI.playbackRoutes.last?.host == DramaAPI.playbackRetryHost)
         let playbackSignature = try await ProtocolSigner(resourceDirectory: resources).signedRequest(baseURL: "https://\(DramaAPI.playbackHost)/reading/bookapi/video_tab/multi_video_model/v1/",
             query: playbackQuery + DramaAPI.tabVideoQuery(episodeID: "7600000000000000001"), body: nil, device: playbackDevice)
@@ -492,17 +531,17 @@ import JavaScriptCore
         let keylessModel: [String: Any] = ["video_list":[videoRow("h264","https://v1.qznovelvod.com/nokey.mp4",1080).merging(["encrypt_info":["encrypt":true]]) { $1 }]]
         let keyedModel: [String: Any] = ["video_list":[videoRow("h264","https://v1.qznovelvod.com/keyed.mp4",1080).merging(["spade_a":spadeSample]) { $1 }]]
         let routeCalls = RouteCalls()
-        let routeRecovered = try await trackAPI.playbackTrack(identity: { routeCalls.identities += 1; return routeIdentity },
+        let routeRecovered = try await trackAPI.playbackTrack(episodeID: "fixture", identity: { routeCalls.identities += 1; return routeIdentity },
             read: { route, _ in routeCalls.routes.append(route); return .model(route.post ? keyedModel : keylessModel) },
             use: { try await trackAPI.modelTrack($0) })
         precondition(routeRecovered.url.absoluteString == "https://v1.qznovelvod.com/keyed.mp4" && routeCalls.routes == Array(DramaAPI.playbackRoutes.prefix(2)))
-        let routeTrace = await trackAPI.lastPlaybackTrace
+        let routeTrace = await trackAPI.playbackTrace(episodeID: "fixture")
         precondition(routeTrace == "G:b=unusable P:b=ok", routeTrace)
         // Every route failing: the model error is reported ahead of HTTP and empty-response errors.
         let allCalls = RouteCalls()
         let allAPI = DramaAPI(resourceDirectory: resources)
         do {
-            _ = try await allAPI.playbackTrack(identity: { allCalls.identities += 1; return routeIdentity },
+            _ = try await allAPI.playbackTrack(episodeID: "fixture", identity: { allCalls.identities += 1; return routeIdentity },
                 read: { route, _ in
                     allCalls.routes.append(route)
                     if route.post { if route.host == DramaAPI.playbackHost { return .empty }; throw URLError(.timedOut) }
@@ -513,7 +552,7 @@ import JavaScriptCore
             precondition(error.localizedDescription == "当前分集的播放地址或解密信息暂时不可用", error.localizedDescription)
             precondition(!(error is URLError))
         }
-        precondition(allCalls.routes == DramaAPI.playbackRoutes && allCalls.identities == 2)
+        precondition(allCalls.routes == DramaAPI.playbackRoutes && allCalls.identities == 1)
         // Single-episode endpoint (2026-11-11): signatures match the GPL reference byte for byte (LiuWQ0809/hongguo-android e73ed41).
         let signQuery = "aid=8662&device_id=123456789", signBody = Data("{\"video_id\":\"123\"}".utf8), signNonce = Data((0...10).map { UInt8($0) })
         precondition(PlayerSign.gorgon(query: signQuery, body: signBody, timestamp: 1700000000) == "8404401c0000f27a76e6957ca1b97022103fad22c9d970977ebb")
@@ -527,8 +566,8 @@ import JavaScriptCore
         let singleQuery = DramaAPI.singleQuery(routeIdentity, nowMs: 1700000000123)
         precondition(singleQuery.hasPrefix("_rticket=1700000000123&ac=wifi&aid=8662&"), singleQuery)
         precondition(singleQuery.contains("&device_id=7777777777777777&") && singleQuery.contains("&iid=8888888888888888&")
-            && singleQuery.contains("&resolution=1280*2772&") && singleQuery.hasSuffix("&version_code=73532&version_name=7.3.5.32"))
-        precondition(!singleQuery.contains("pv_player") && !singleQuery.contains("cdid") && !singleQuery.contains("host_abi"))
+            && singleQuery.contains("&resolution=1920*1080&") && singleQuery.hasSuffix("&version_code=74332&version_name=7.4.3.32"))
+        precondition(singleQuery.contains("pv_player=74332") && singleQuery.contains("cdid=") && singleQuery.contains("host_abi="))
         let singleModelJSON = "{\"video_id\":\"v1\",\"video_list\":[]}"
         for value in [try ProtocolJSON.object(Data(singleModelJSON.utf8)), singleModelJSON, Data(singleModelJSON.utf8).base64EncodedString()] as [Any] {
             let reply = try ProtocolJSON.data(["code":0, "data":["video_model":value]])
@@ -543,39 +582,39 @@ import JavaScriptCore
         // The single endpoint goes first with the route identity; a usable model ends the fetch without old routes.
         let singleCalls = RouteCalls()
         let singleAPI = DramaAPI(resourceDirectory: resources)
-        let singleTrack = try await singleAPI.playbackTrack(identity: { singleCalls.identities += 1; return routeIdentity },
+        let singleTrack = try await singleAPI.playbackTrack(episodeID: "fixture", identity: { singleCalls.identities += 1; return routeIdentity },
             single: { identity in precondition(identity.deviceID == routeIdentity.deviceID); return .model(keyedModel) },
             read: { route, _ in singleCalls.routes.append(route); return .empty }, use: { try await trackAPI.modelTrack($0) })
         precondition(singleTrack.url.absoluteString == "https://v1.qznovelvod.com/keyed.mp4" && singleCalls.routes.isEmpty && singleCalls.identities == 1)
-        let singleTrace = await singleAPI.lastPlaybackTrace
+        let singleTrace = await singleAPI.playbackTrace(episodeID: "fixture")
         precondition(singleTrace == "S=ok", singleTrace)
         // An empty single answer falls through to the old routes in their usual order.
         let fallCalls = RouteCalls()
-        let fellBack = try await trackAPI.playbackTrack(pause: {}, identity: { routeIdentity }, single: { _ in .empty },
+        let fellBack = try await trackAPI.playbackTrack(episodeID: "fixture", pause: {}, identity: { routeIdentity }, single: { _ in .empty },
             read: { route, _ in fallCalls.routes.append(route); return .model(route.post ? keyedModel : keylessModel) },
             use: { try await trackAPI.modelTrack($0) })
         precondition(fellBack.url.absoluteString == "https://v1.qznovelvod.com/keyed.mp4" && fallCalls.routes == Array(DramaAPI.playbackRoutes.prefix(2)))
-        let fallTrace = await trackAPI.lastPlaybackTrace
+        let fallTrace = await trackAPI.playbackTrace(episodeID: "fixture")
         precondition(fallTrace == "S=0B S=0B G:b=unusable P:b=ok", fallTrace)
         // A single model that yields no track is reported ahead of empty old routes.
         do {
-            _ = try await trackAPI.playbackTrack(identity: { routeIdentity }, single: { _ in .model(keylessModel) },
+            _ = try await trackAPI.playbackTrack(episodeID: "fixture", identity: { routeIdentity }, single: { _ in .model(keylessModel) },
                 read: { _, _ in .empty }, use: { try await trackAPI.modelTrack($0) })
             fatalError("Keyless single model with empty routes must not play")
         } catch { precondition(error.localizedDescription == "当前分集的播放地址或解密信息暂时不可用", error.localizedDescription) }
         // Without any model the earlier errors keep their meaning.
         do {
-            _ = try await trackAPI.playbackTrack(identity: { routeIdentity }, read: { _, _ in .empty }, use: { _ in fatalError("No model") })
+            _ = try await trackAPI.playbackTrack(episodeID: "fixture", identity: { routeIdentity }, read: { _, _ in .empty }, use: { _ in fatalError("No model") })
             fatalError("Empty answers must fail")
         } catch { precondition(error.localizedDescription.contains("空响应")) }
         do {
-            _ = try await trackAPI.playbackTrack(identity: { routeIdentity }, read: { route, _ in if route.post { throw URLError(.timedOut) }; return .empty }, use: { _ in fatalError("No model") })
+            _ = try await trackAPI.playbackTrack(episodeID: "fixture", identity: { routeIdentity }, read: { route, _ in if route.post { throw URLError(.timedOut) }; return .empty }, use: { _ in fatalError("No model") })
             fatalError("Failed reads must fail")
         } catch { precondition(error is URLError) }
         // A server rejection still ends the fetch at once.
         let rejectCalls = RouteCalls()
         do {
-            _ = try await trackAPI.playbackTrack(identity: { routeIdentity }, read: { route, _ in rejectCalls.routes.append(route); throw HGError.message("当前分集暂未提供播放信息") }, use: { _ in fatalError("No model") })
+            _ = try await trackAPI.playbackTrack(episodeID: "fixture", identity: { routeIdentity }, read: { route, _ in rejectCalls.routes.append(route); throw HGError.message("当前分集暂未提供播放信息") }, use: { _ in fatalError("No model") })
             fatalError("Rejected episodes must fail")
         } catch { precondition(error.localizedDescription == "当前分集暂未提供播放信息" && rejectCalls.routes.count == 1) }
         print("PASS: video_tab playback model request and parsing.")
@@ -589,12 +628,18 @@ private func checkRecommendations(resources: URL) async throws {
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
     let profile = folder.appendingPathComponent("device.json")
-    let identity = RegisteredIdentity(deviceID: "7000000000000011", installID: "7000000000000012",
+    let identity = RegisteredIdentity(deviceID: "7000000000000091", installID: "7000000000000092",
                                       cdid: "fixture-cdid", appDeviceCookie: "", openUDID: "fixture-openudid")
     try JSONEncoder().encode(identity).write(to: profile)
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [RecommendationFixtureProtocol.self]
-    let first = try await DramaAPI(resourceDirectory: resources, configuration: config, profile: profile).recommend()
+    let api = DramaAPI(resourceDirectory: resources, configuration: config, profile: profile)
+    let first = try await api.recommend()
+    let migrated = try Data(contentsOf: profile)
+    let saved = try ProtocolJSON.object(migrated)
+    precondition(saved["deviceProfileVersion"] as? Int == 1)
+    precondition(ProtocolJSON.dictionary(saved["identity"])["deviceID"] as? String == "7000000000000011")
+    precondition(RecommendationFixtureProtocol.registrationCount() == 1, "Legacy recommendation device must migrate once")
     precondition(first.dramas.map(\.id) == ["7000000000000101", "7000000000000102"])
     precondition(first.dramas.first?.title == "预加载")
     precondition(first.hasMore && first.nextOffset == 20)
@@ -603,27 +648,113 @@ private func checkRecommendations(resources: URL) async throws {
     let next = try await resumed.recommend(cursor: cursor)
     precondition(next.dramas.map(\.id) == ["7000000000000103"])
     precondition(!next.hasMore && next.nextCursor == nil)
+    let reloaded = try Data(contentsOf: profile)
+    precondition(reloaded == migrated && RecommendationFixtureProtocol.registrationCount() == 1,
+                 "Current recommendation device must survive relaunch")
+
+    let corrupt = Data("{".utf8)
+    try corrupt.write(to: profile)
+    let broken = DramaAPI(resourceDirectory: resources, configuration: config, profile: profile)
+    do {
+        _ = try await broken.recommend()
+        fatalError("Corrupt recommendation device must fail")
+    } catch is DecodingError { }
+    let preserved = try Data(contentsOf: profile)
+    precondition(preserved == corrupt && RecommendationFixtureProtocol.registrationCount() == 1)
+
+    let malformedVersion = Data(#"{"deviceProfileVersion":"1"}"#.utf8)
+    try malformedVersion.write(to: profile)
+    let malformed = DramaAPI(resourceDirectory: resources, configuration: config, profile: profile)
+    do {
+        _ = try await malformed.recommend()
+        fatalError("Malformed recommendation device version must fail")
+    } catch is DecodingError { }
+    precondition(RecommendationFixtureProtocol.registrationCount() == 1)
+    print("PASS recommendationDeviceMigrationPreservesCorruptProfiles")
+
+    RecommendationFixtureProtocol.failNextRecommendation()
+    let fallback = try await api.home(feed: "guess", offset: 0)
+    let usingHotFeed = await api.recommendationUsesHotFeed
+    precondition(fallback.dramas.first?.title == "热度兜底" && fallback.hasMore && usingHotFeed)
+    let more = try await api.home(feed: "guess", offset: fallback.nextOffset)
+    precondition(more.dramas.map(\.title) == ["热度续页"])
+    let refreshed = try await api.home(feed: "guess", offset: 0)
+    let recovered = await api.recommendationUsesHotFeed
+    precondition(refreshed.dramas.map(\.id) == first.dramas.map(\.id) && !recovered)
+    print("PASS recommendationRefreshRetriesAfterHotFeedFallback")
 }
 
 private final class RecommendationFixtureProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var registrations = 0
+    private static var failTab = false
+    private static var hotReads = 0
+
+    private static func hotPage() -> String {
+        lock.lock(); defer { lock.unlock() }
+        hotReads += 1
+        if hotReads == 1 {
+            let rows = (0..<18).map { index in
+                #"{"series_id":"\#(7000000000000200 + index)","title":"热度兜底"}"#
+            }.joined(separator: ",")
+            return #"{"code":0,"data":{"has_more":true,"next_offset":20,"video_data":[\#(rows)]}}"#
+        }
+        return #"{"code":0,"data":{"has_more":false,"video_data":[{"series_id":"7000000000000300","title":"热度续页"}]}}"#
+    }
+
+    static func registrationCount() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return registrations
+    }
+
+    static func failNextRecommendation() {
+        lock.lock(); defer { lock.unlock() }
+        failTab = true
+    }
+
+    private static func consumeTabFailure() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let failed = failTab
+        failTab = false
+        return failed
+    }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        guard let url = request.url, request.httpMethod == "GET",
+        guard let url = request.url,
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
+        switch (components.percentEncodedPath, request.httpMethod) {
+        case ("/service/2/device_register/", "POST"):
+            Self.lock.lock()
+            Self.registrations += 1
+            Self.lock.unlock()
+            respond(url, #"{"device_id":7000000000000011,"install_id":7000000000000012}"#)
+            return
+        case ("/service/2/app_alert_check/", _):
+            respond(url, "{}")
+            return
+        case ("/reading/distribution/category/landpage/v", "POST"):
+            respond(url, Self.hotPage())
+            return
+        default: break
+        }
         let query = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
         guard query["device_id"] == "7000000000000011", query["iid"] == "7000000000000012",
-              query["openudid"] == "fixture-openudid" else {
+              query["openudid"]?.count == 16, request.httpMethod == "GET" else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }
         let json: String
         switch (url.path, query["tab_type"], query["offset"], query["session_id"]) {
         case ("/reading/bookapi/bookmall/tab/v", "-1", "0", nil):
+            if Self.consumeTabFailure() {
+                respond(url, #"{"code":500}"#)
+                return
+            }
             json = """
             {"code":0,"data":{"tab_item":[{"tab_type":16,"session_id":"preload","client_template":2,"cell_data":[
               {"cell_id_str":"1234","show_type":1},
@@ -654,6 +785,10 @@ private final class RecommendationFixtureProtocol: URLProtocol, @unchecked Senda
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }
+        respond(url, json)
+    }
+
+    private func respond(_ url: URL, _ json: String) {
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(json.utf8))

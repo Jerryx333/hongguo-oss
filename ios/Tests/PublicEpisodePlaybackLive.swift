@@ -80,7 +80,7 @@ private final class MixedAppReplies: EmptyAppReplies, @unchecked Sendable {
             var stage = "track"
             do {
                 let track = try await api.track(episodeID: sample.episodeID, seriesID: sample.seriesID)
-                let trace = await api.lastPlaybackTrace
+                let trace = await api.playbackTrace(episodeID: sample.episodeID)
                 guard trace.contains("=0B"), trace.contains("W=ok"),
                       !sample.mixedAppReplies || trace.contains("=failed"), !track.encrypted, track.spadeA.isEmpty else {
                     throw HGError.message("Unexpected public media selection")
@@ -91,9 +91,10 @@ private final class MixedAppReplies: EmptyAppReplies, @unchecked Sendable {
                 let stream = try await ProgressivePlayback.make(source: source)
                 defer { stream.close() }
                 let result = try await play(asset: AVURLAsset(url: stream.url))
-                print("PASS \(sample.label) \(result) trace=\(await api.lastPlaybackTrace)")
-            } catch PublicEpisodeSource.Failure.unavailable where sample.acceptsGuestLimit && stage == "track" {
-                let trace = await api.lastPlaybackTrace
+                print("PASS \(sample.label) \(result) trace=\(await api.playbackTrace(episodeID: sample.episodeID))")
+            } catch let error as DramaAPI.CombinedPlaybackFailure
+                where sample.acceptsGuestLimit && stage == "track" && error.guestUnavailable {
+                let trace = await api.playbackTrace(episodeID: sample.episodeID)
                 if trace.contains("=0B"), trace.contains("W=failed") {
                     print("PASS \(sample.label) public source unavailable, no media requested trace=\(trace)")
                 } else {
@@ -108,7 +109,7 @@ private final class MixedAppReplies: EmptyAppReplies, @unchecked Sendable {
                 } else {
                     detail = (error as NSError).domain + "/" + String((error as NSError).code)
                 }
-                let trace = await api.lastPlaybackTrace
+                let trace = await api.playbackTrace(episodeID: sample.episodeID)
                 if stage == "track" {
                     stage = trace.contains("W=failed") ? "guest-source" : "app-lookup"
                 }

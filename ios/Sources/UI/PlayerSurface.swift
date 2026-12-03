@@ -3,7 +3,7 @@ import Combine
 import SwiftUI
 import UIKit
 
-/// One picture layer for the whole player screen. Episodes swap the layer's player instead of replacing the layer,
+/// One picture layer for the whole player screen. Episodes share the queue player and its layer,
 /// so 小窗播放 (picture in picture) keeps running when autoplay moves to the next episode.
 @MainActor
 final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
@@ -29,7 +29,12 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
 
     func bind(_ session: PlayerSession) {
         guard self.session !== session else { return }
+        self.session?.surfaceDisplayed = nil
         self.session = session
+        session.surfaceDisplayed = { [weak self, weak session] in
+            guard let self, let player = session?.player, self.view.playerLayer.player === player else { return false }
+            return self.view.playerLayer.isReadyForDisplay
+        }
         playerSubscription = session.$player.sink { [weak self] player in self?.view.playerLayer.player = player }
         observations = [view.playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
             guard layer.isReadyForDisplay else { return }
@@ -54,6 +59,8 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
     }
 
     func unbind() {
+        session?.setPictureInPicture(false)
+        session?.surfaceDisplayed = nil
         pip?.stopPictureInPicture()
         pip?.delegate = nil; pip = nil
         observations.removeAll(); playerSubscription = nil
@@ -68,14 +75,20 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
         Task { @MainActor in self.pipStarting = true }
     }
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
-        Task { @MainActor in self.pipStarting = false; self.pipActive = true }
+        Task { @MainActor in
+            guard self.pip === controller else { return }
+            self.pipStarting = false; self.pipActive = true
+            self.session?.setPictureInPicture(true)
+        }
     }
     nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         Task { @MainActor in self.pipStarting = false; self.pipActive = false }
     }
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
         Task { @MainActor in
+            guard self.pip === controller else { return }
             self.pipStarting = false; self.pipActive = false
+            self.session?.setPictureInPicture(false)
             if UIApplication.shared.applicationState == .background { self.closedInBackground?() }
         }
     }

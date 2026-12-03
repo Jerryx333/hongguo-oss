@@ -306,7 +306,7 @@ final class HomeFeedStore: ObservableObject {
                 let page = try await api.home(feed: feed, offset: offset, cursor: cursor, timing: timing, onPreload: onPreload)
                 let usedHotFeed = await api.recommendationUsesHotFeed
                 try Task.checkCancellation()
-                if usedHotFeed { self?.recommendationUsesHotFeed = true }
+                self?.recommendationUsesHotFeed = usedHotFeed
                 if let launch { self?.primeLaunch(page.dramas, launch: launch) }
                 self?.persistRecommendations(adding: page.dramas)
                 self?.backfillFirstEpisodes()
@@ -315,7 +315,7 @@ final class HomeFeedStore: ObservableObject {
             } catch {
                 let usedHotFeed = await api.recommendationUsesHotFeed
                 if !Task.isCancelled {
-                    if usedHotFeed { self?.recommendationUsesHotFeed = true }
+                    self?.recommendationUsesHotFeed = usedHotFeed
                     if self?.loader.dramas.isEmpty == true { self?.finishLaunch() }
                 }
                 throw error

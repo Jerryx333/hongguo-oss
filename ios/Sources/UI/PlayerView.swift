@@ -156,6 +156,7 @@ struct PlayerScreen: View {
             .onChange(of: speedsVisible) { _, shown in if shown { session.endHold() } }
             .onChange(of: session.app.prefersHD) { _, _ in session.qualityChanged() }
             .onChange(of: session.app.preloadNext) { _, _ in session.preferencesChanged() }
+            .onChange(of: session.app.autoNext) { _, _ in session.preferencesChanged() }
             // Anything the viewer has to act on brings the controls back: an error, the end of the last episode, a pause they did not ask for.
             .onChange(of: session.error) { _, error in if error != nil { cleanScreen = false } }
             .onChange(of: session.endMessage) { _, message in if message != nil { cleanScreen = false } }

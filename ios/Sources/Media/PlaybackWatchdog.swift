@@ -37,6 +37,25 @@ struct PlaybackWatchdog {
     }
 }
 
+enum PlayerSessionPolicy {
+    static func canMarkFirstFrame(ready: Bool, preparing: Bool, surfaceDisplayed: Bool,
+                                  pictureInPicture: Bool, position: Double) -> Bool {
+        ready && !preparing && (surfaceDisplayed || (pictureInPicture && position > 0))
+    }
+
+    static func canAdoptQueuedNext(current: Int, requested: Int?) -> Bool {
+        requested == nil || requested == current + 1
+    }
+}
+
+struct PictureInPicturePreparationRetry {
+    private var retryAfter: TimeInterval = 0
+
+    func allowsAttempt(at time: TimeInterval) -> Bool { time >= retryAfter }
+
+    mutating func failed(at time: TimeInterval) { retryAfter = time + 3 }
+}
+
 struct PlaybackStall: Codable, Identifiable {
     var id = UUID()
     let time: Date

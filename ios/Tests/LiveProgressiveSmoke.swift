@@ -193,15 +193,33 @@ private final class PlaybackRun: @unchecked Sendable {
             let resources = URL(fileURLWithPath: CommandLine.arguments.last!, isDirectory: true)
             let api = DramaAPI(resourceDirectory: resources)
             stage = "track"
-            let page = try await api.home(feed: "hot", offset: 0)
-            guard let drama = page.dramas.first else { throw MediaError.unavailable }
+            func argument(_ prefix: String) -> String? {
+                CommandLine.arguments.first(where: { $0.hasPrefix(prefix) }).map { String($0.dropFirst(prefix.count)) }
+            }
+            let drama: Drama
+            if let id = argument("--series=") {
+                guard ProtocolJSON.identifier(id) != nil else { throw HGError.message("剧集编号无效") }
+                drama = Drama(id: id, title: "", coverURL: "", summary: "", episodeCount: 0)
+            } else {
+                let page = try await api.home(feed: "hot", offset: 0)
+                guard let first = page.dramas.first else { throw MediaError.unavailable }
+                drama = first
+            }
             let detail = try await api.detail(drama: drama)
-            guard let episode = detail.episodes.first else { throw MediaError.unavailable }
-            let requested = CommandLine.arguments.first(where: { $0.hasPrefix("--episode=") })?.dropFirst("--episode=".count).description ?? episode.id
+            let number = Int(argument("--number=") ?? "1") ?? 0
+            guard number > 0, detail.episodes.indices.contains(number - 1) else { throw MediaError.unavailable }
+            let requested = argument("--episode=") ?? detail.episodes[number - 1].id
             let seriesID = detail.episodes.contains(where: { $0.id == requested }) ? detail.drama.id : nil
             let trackStarted = ProcessInfo.processInfo.systemUptime
-            let track = try await api.track(episodeID: requested, seriesID: seriesID)
-            print("playback_trace=\(await api.lastPlaybackTrace)")
+            let track: VideoTrack
+            do {
+                track = try await api.track(episodeID: requested, seriesID: seriesID)
+            } catch {
+                print("playback_trace=\(await api.playbackTrace(episodeID: requested))")
+                throw error
+            }
+            print("playback_trace=\(await api.playbackTrace(episodeID: requested)) quality=\(track.definition)")
+            if CommandLine.arguments.contains("--track-only") { return }
             stage = "range-index"
             let started = ProcessInfo.processInfo.systemUptime
             let timings = RouteTimings()
